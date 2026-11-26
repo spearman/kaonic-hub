@@ -79,7 +79,11 @@ fn args() -> Result<Args, String> {
         interface: "kaonic0".into(),
         advertise: Vec::new(),
         // One radio frame carries 896 B of Reticulum packet: 799 B of link payload over relays.
+        #[cfg(not(feature = "binary-coder"))]
         max_packet: 799,
+        // Uncoded, it carries 2031 B: 1513 B of link payload gives the VPN a 1500 B MTU.
+        #[cfg(feature = "binary-coder")]
+        max_packet: 1513,
         limits: Default::default(),
         share: Default::default(),
         forward: kaonic_vpn::forward::defaults(),

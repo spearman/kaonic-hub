@@ -7,10 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Uncoded, CRC-checked radio frames instead of LDPC.
+binary-coder = []
+
 [dependencies]
-# kaonic-frame is a local checkout for now; pinned by git rev before the first release.
+# kaonic-frame and kaonic-net come from kaonic-radio main; Cargo.lock pins the commit.
 reticulum = { workspace = true }
-kaonic-frame = { path = "../../kaonic-radio-ks/kaonic-frame" }
+kaonic-frame = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 kaonic-handshake = { path = "../kaonic-handshake" }
 kaonic-mux = { path = "../kaonic-mux" }
 kaonic-trust = { path = "../kaonic-trust" }
@@ -31,7 +35,7 @@ x25519-dalek = { workspace = true }
 
 # The board's CRC goes through the kernel's crypto API (AF_ALG); elsewhere the same CRC in software.
 [target.'cfg(target_os = "linux")'.dependencies]
-kaonic-net = { path = "../../kaonic-radio-ks/kaonic-net" }
+kaonic-net = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-kaonic-net = { path = "../../kaonic-radio-ks/kaonic-net", default-features = false, features = ["machine-host"] }
+kaonic-net = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main", default-features = false, features = ["machine-host"] }

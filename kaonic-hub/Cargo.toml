@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Uncoded radio frames (no LDPC) and a 1500 B VPN MTU; every node must use the same.
+binary-coder = ["kaonic-mesh/binary-coder"]
+
 [dependencies]
 argon2 = { workspace = true, features = ["password-hash", "std"] }
 axum = { workspace = true }

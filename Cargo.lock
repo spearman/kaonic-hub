@@ -703,6 +703,7 @@ dependencies = [
 [[package]]
 name = "kaonic-crc"
 version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
 dependencies = [
  "crc32fast",
  "libc",
@@ -712,6 +713,7 @@ dependencies = [
 [[package]]
 name = "kaonic-frame"
 version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
 
 [[package]]
 name = "kaonic-handshake"
@@ -840,6 +842,7 @@ version = "0.1.0"
 [[package]]
 name = "kaonic-net"
 version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
 dependencies = [
  "kaonic-crc",
  "kaonic-frame",

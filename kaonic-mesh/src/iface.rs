@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaonic_frame::frame::{Frame, FrameSegment};
+#[cfg(not(feature = "binary-coder"))]
 use kaonic_net::coder::LdpcPacketCoder;
 use kaonic_net::error::NetworkError;
 use kaonic_net::network::Network;
@@ -51,7 +52,14 @@ const BULK_SOJOURN: std::time::Duration = std::time::Duration::from_millis(150);
 /// A radio fault repeats for every packet: it is logged at most this often.
 const FAULT_LOG_EVERY: Duration = Duration::from_secs(10);
 
-type RadioNetwork = Network<FRAME_SIZE, SEGMENTS, REASSEMBLY_QUEUE, LdpcPacketCoder<FRAME_SIZE>>;
+#[cfg(feature = "binary-coder")]
+mod checked;
+
+#[cfg(not(feature = "binary-coder"))]
+type Coder = LdpcPacketCoder<FRAME_SIZE>;
+#[cfg(feature = "binary-coder")]
+type Coder = checked::CheckedCoder;
+type RadioNetwork = Network<FRAME_SIZE, SEGMENTS, REASSEMBLY_QUEUE, Coder>;
 
 /// What the radio heard from each direct neighbour, by destination hash.
 /// The signal of the last first-hand announce from each destination, until the transport has
@@ -225,7 +233,7 @@ impl RadioInterface {
         };
 
         let transmit = tokio::spawn(async move {
-            let mut network = RadioNetwork::new(LdpcPacketCoder::new());
+            let mut network = RadioNetwork::new(Coder::new());
             let mut serialized = vec![0u8; reticulum::packet::PACKET_MDU * 2];
             let mut frames = [Frame::<FRAME_SIZE>::new(); SEGMENTS];
             let mut quiet_until = tokio::time::Instant::now();
@@ -321,7 +329,7 @@ fn decode(
     neighbours: Neighbours,
     airtime: impl Fn(usize) -> u64,
 ) {
-    let mut network = RadioNetwork::new(LdpcPacketCoder::new());
+    let mut network = RadioNetwork::new(Coder::new());
     let mut assembled = FrameSegment::<FRAME_SIZE, SEGMENTS>::new();
     while let Ok(Heard { bytes, rssi, now }) = heard.recv() {
         let length = bytes.len();
