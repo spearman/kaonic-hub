@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Find the VPN's maximum UDP rate with iperf3.
+"""Bench the VPN's UDP and TCP throughput with iperf3.
 
-For each datagram size, runs `iperf3 -u` tests against a server across the VPN:
-it doubles the offered rate until loss goes past --loss-pct, then bisects
-between the last good and the first lossy rate until they are within
---precision of each other. The result per size is the highest good rate.
+UDP (the default): for each datagram size, runs `iperf3 -u` tests against a
+server across the VPN: it doubles the offered rate until loss goes past
+--loss-pct, then bisects between the last good and the first lossy rate until
+they are within --precision of each other. The result per size is the highest
+good rate.
+
+TCP (--proto tcp): one test per segment size (MSS, `-M`) with no rate limit:
+TCP finds its own rate, and the table shows its goodput, retransmits and RTT.
+With --tcp-search, runs the same rate search as UDP instead, with `-b`.
 
     python3 bench-iperf3.py 10.78.188.84                  # iperf3 -s already running there
     python3 bench-iperf3.py 10.78.188.84 --server "ssh root@10.78.188.84"
     python3 bench-iperf3.py 10.78.188.84 --sizes 758,512,256 --loss-pct 2 --secs 20
+    python3 bench-iperf3.py 10.78.188.84 --proto tcp
+    python3 bench-iperf3.py 10.78.188.84 --proto tcp --tcp-search
     python3 bench-iperf3.py 10.78.188.84 --dry-run        # show the first commands
 
 The client runs on this machine. The server is either already running
@@ -24,6 +31,21 @@ Loss: the larger of what the server reports (gaps in the sequence numbers) and
 the share of sent bytes that never arrived. The VPN queues packets, so at
 overload some are still in flight when the test ends; the server does not see
 those as lost, but they were not delivered at that rate either.
+
+TCP sizes are segment sizes (MSS): each packet is the MSS plus 40 B of IPv4 and
+TCP headers, so 746 is the largest at the 786 B tunnel MTU (the VPN clamps
+connections to it anyway). iperf3's `-l` is only how much it writes to the
+socket at a time; TCP cuts the stream into segments itself. It does matter for
+the figures: iperf3 counts TCP bytes in whole writes, so the script passes
+`-l 1K` (--tcp-length) instead of iperf3's 128 KB, which would round a slow
+link's result down to nothing.
+
+TCP figures: goodput is what the server received. Retransmit % is retransmitted
+segments against the segments received (bytes / MSS). RTT is the sender's
+smoothed RTT (mean and max over the test), from Linux. In --tcp-search, a rate
+is good when retransmits stay within --loss-pct and the goodput is within
+--loss-pct of the offered rate: paced by -b, TCP slows down to what the link
+carries rather than losing much.
 
 Rates are in bits per second, decimal (20K = 20000, 1.5M = 1500000).
 """
@@ -41,6 +63,8 @@ from datetime import datetime
 from pathlib import Path
 
 UDP = "udp"
+TCP = "tcp"
+DEFAULT_SIZES = {UDP: "758,512,256", TCP: "746,512,256"}
 
 # Allowed beyond --secs for one test: connecting and collecting the server's
 # results over a VPN that may be saturated.
@@ -66,6 +90,10 @@ def parse_rate(text):
 
 def kbps(bps):
     return "" if bps is None else f"{bps / 1000:.1f}"
+
+
+def fmt(value, spec, unit=""):
+    return "" if value is None else f"{value:{spec}}{unit}"
 
 
 # --- iperf3 ----------------------------------------------------------------------
@@ -140,6 +168,12 @@ def udp_argv(args, rate, size):
             "-t", str(args.secs), "-J", "--connect-timeout", "5000"]
 
 
+def tcp_argv(args, size, rate=None):
+    return (["iperf3", "-c", args.addr, "-p", str(args.port), "-M", str(size), "-l", args.tcp_length]
+            + (["-b", str(rate)] if rate else [])
+            + ["-t", str(args.secs), "-J", "--connect-timeout", "5000"])
+
+
 def udp_result(report):
     """Figures from an iperf3 -J UDP client report: newer iperf3 has sum_sent and
     sum_received; older ones have one `sum` holding the server's loss figures."""
@@ -169,6 +203,28 @@ def udp_result(report):
         "jitter_ms": jitter,
         "packets": (recv or total).get("packets"),
         "lost_packets": (recv or total).get("lost_packets"),
+    }
+
+
+def tcp_result(report, mss):
+    """Figures from an iperf3 -J TCP client report (the client is the sender)."""
+    end = report.get("end", {})
+    sent, recv = end.get("sum_sent") or {}, end.get("sum_received") or {}
+    retransmits = sent.get("retransmits")
+    recv_bytes = recv.get("bytes")
+    retrans_pct = None
+    if retransmits is not None and recv_bytes:
+        retrans_pct = 100 * retransmits * mss / recv_bytes
+    streams = end.get("streams") or [{}]
+    sender = streams[0].get("sender") or {}
+    ms = lambda us: None if us is None else us / 1000
+    return {
+        "sent_bps": sent.get("bits_per_second"),
+        "recv_bps": recv.get("bits_per_second"),
+        "retransmits": retransmits,
+        "retrans_pct": retrans_pct,
+        "mean_rtt_ms": ms(sender.get("mean_rtt")),
+        "max_rtt_ms": ms(sender.get("max_rtt")),
     }
 
 
@@ -209,7 +265,7 @@ def run_iperf3(argv, timeout, json_path):
     return (None, report["error"]) if report.get("error") else (report, None)
 
 
-# --- UDP search ----------------------------------------------------------------
+# --- rate search -----------------------------------------------------------------
 
 
 def search(test, start, maximum, precision):
@@ -257,27 +313,47 @@ def search(test, start, maximum, precision):
     return good, bad, rows
 
 
-def udp_test(args, size, out_dir, counter, all_rows):
-    def test(rate):
+def tcp_judge(args, row):
+    """--tcp-search: good when retransmits and the shortfall from the offered rate
+    are both within --loss-pct."""
+    recv, retrans = row["recv_bps"], row["retrans_pct"]
+    if recv is None or recv < row["rate_bps"] * (1 - args.loss_pct / 100):
+        return "short"
+    if retrans is not None and retrans > args.loss_pct:
+        return "lossy"
+    return "good"
+
+
+def make_test(args, size, out_dir, counter, all_rows):
+    """`test(rate) -> row` for one size; rate None is a TCP test with no -b."""
+    def test(rate=None):
         counter[0] += 1
         n = counter[0]
         if n > 1 and args.gap:
             time.sleep(args.gap)
-        argv = udp_argv(args, rate, size)
-        report, error = run_iperf3(argv, args.secs + TEST_MARGIN_S, out_dir / f"{n:03d}-udp-{size}-{rate}.json")
-        row = {"test": n, "proto": UDP, "size": size, "rate_bps": rate}
+        name = f"{n:03d}-{args.proto}-{size}" + (f"-{rate}" if rate else "")
+        argv = udp_argv(args, rate, size) if args.proto == UDP else tcp_argv(args, size, rate)
+        report, error = run_iperf3(argv, args.secs + TEST_MARGIN_S, out_dir / f"{name}.json")
+        row = {"test": n, "proto": args.proto, "size": size, "rate_bps": rate}
         if error:
             row.update(status="error", error=error)
-        else:
+        elif args.proto == UDP:
             row.update(udp_result(report))
             loss = row["loss_pct"]
             row["status"] = "good" if loss is not None and loss <= args.loss_pct else "lossy"
+        else:
+            row.update(tcp_result(report, size))
+            row["status"] = tcp_judge(args, row) if rate else "ok"
         all_rows.append(row)
-        loss = "" if row.get("loss_pct") is None else f"{row['loss_pct']:.1f}%"
-        jitter = "" if row.get("jitter_ms") is None else f"{row['jitter_ms']:.1f} ms"
-        print(f"  #{n:<3} {size:>5} B  offered {kbps(rate):>8} kbit/s  received {kbps(row.get('recv_bps')):>8} kbit/s"
-              f"  loss {loss:>6}  jitter {jitter:>9}  {row['status']}"
-              + (f": {row['error']}" if row.get("error") else ""), flush=True)
+        offered = f"offered {kbps(rate):>8} kbit/s  " if rate else ""
+        if args.proto == UDP:
+            figures = (f"loss {fmt(row.get('loss_pct'), '.1f', '%'):>6}"
+                       f"  jitter {fmt(row.get('jitter_ms'), '.1f', ' ms'):>9}")
+        else:
+            figures = (f"retransmits {fmt(row.get('retransmits'), 'd'):>4} ({fmt(row.get('retrans_pct'), '.1f', '%')})"
+                       f"  RTT {fmt(row.get('mean_rtt_ms'), '.0f', ' ms'):>7}")
+        print(f"  #{n:<3} {size:>5} B  {offered}received {kbps(row.get('recv_bps')):>8} kbit/s  {figures}"
+              f"  {row['status']}" + (f": {row['error']}" if row.get("error") else ""), flush=True)
         return row
     return test
 
@@ -287,24 +363,42 @@ def udp_test(args, size, out_dir, counter, all_rows):
 
 def table(head, rows):
     widths = [max(len(x) for x in col) for col in zip(head, *rows)]
-    fmt = lambda r: "  ".join(c.rjust(w) for c, w in zip(r, widths))
-    return "\n".join([fmt(head), fmt(["-" * w for w in widths])] + [fmt(r) for r in rows])
+    fmt_row = lambda r: "  ".join(c.rjust(w) for c, w in zip(r, widths))
+    return "\n".join([fmt_row(head), fmt_row(["-" * w for w in widths])] + [fmt_row(r) for r in rows])
 
 
-def udp_summary(results, args):
-    head = ["size B", "max rate kbit/s", "goodput kbit/s", "loss %", "jitter ms", "tests", "note"]
+def search_summary(results, args):
+    """One row per size from the rate search: its highest good rate."""
+    if args.proto == UDP:
+        head = ["size B", "max rate kbit/s", "goodput kbit/s", "loss %", "jitter ms", "tests", "note"]
+        figures = lambda r: [fmt(r.get("loss_pct"), ".1f"), fmt(r.get("jitter_ms"), ".1f")]
+        not_good = "lossy"
+    else:
+        head = ["MSS B", "max rate kbit/s", "goodput kbit/s", "retransmit %", "mean RTT ms", "tests", "note"]
+        figures = lambda r: [fmt(r.get("retrans_pct"), ".1f"), fmt(r.get("mean_rtt_ms"), ".0f")]
+        not_good = "not good"
     rows = []
     for size, (good, bad, runs) in results.items():
         if good is None:
             note = "no rate down to " + kbps(args.start / MIN_RATE_DIVISOR) + " kbit/s was good"
             rows.append([str(size), "-", "-", "-", "-", str(len(runs)), note])
             continue
-        if bad is None:
-            note = "no loss up to --max"
-        else:
-            note = f"lossy at {kbps(bad)}"
-        rows.append([str(size), kbps(good["rate_bps"]), kbps(good["recv_bps"]), f"{good['loss_pct']:.1f}",
-                     "" if good.get("jitter_ms") is None else f"{good['jitter_ms']:.1f}", str(len(runs)), note])
+        note = "good up to --max" if bad is None else f"{not_good} at {kbps(bad)}"
+        rows.append([str(size), kbps(good["rate_bps"]), kbps(good["recv_bps"])] + figures(good)
+                    + [str(len(runs)), note])
+    return table(head, rows)
+
+
+def tcp_sweep_summary(results):
+    """One row per MSS from the unlimited TCP tests."""
+    head = ["MSS B", "goodput kbit/s", "retransmits", "retransmit %", "mean RTT ms", "max RTT ms", "note"]
+    rows = []
+    for size, row in results.items():
+        if row["status"] == "error":
+            rows.append([str(size), "-", "-", "-", "-", "-", row["error"]])
+            continue
+        rows.append([str(size), kbps(row["recv_bps"]), fmt(row["retransmits"], "d"), fmt(row["retrans_pct"], ".1f"),
+                     fmt(row["mean_rtt_ms"], ".0f"), fmt(row["max_rtt_ms"], ".0f"), ""])
     return table(head, rows)
 
 
@@ -324,13 +418,21 @@ def write_csv(path, rows):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("addr", help="the iperf3 server's address across the VPN")
-    p.add_argument("--proto", choices=[UDP], default=UDP, help="what to bench (default: %(default)s)")
+    p.add_argument("--proto", choices=[UDP, TCP], default=UDP, help="what to bench (default: %(default)s)")
     p.add_argument("--server", default="",
                    help="start iperf3 -s under this command prefix, e.g. \"ssh root@host\" "
                         "(default: it is already running)")
     p.add_argument("--port", type=int, default=5201, help="iperf3 port (default: %(default)s)")
-    p.add_argument("--sizes", default="758,512,256", help="UDP datagram sizes in bytes (default: %(default)s)")
-    p.add_argument("--loss-pct", type=float, default=3, help="highest acceptable loss %% (default: %(default)s)")
+    p.add_argument("--sizes", help=f"UDP datagram sizes / TCP segment sizes (MSS) in bytes "
+                                   f"(default: {DEFAULT_SIZES[UDP]} / {DEFAULT_SIZES[TCP]})")
+    p.add_argument("--loss-pct", type=float, default=3,
+                   help="highest acceptable loss %% (--tcp-search: retransmits and shortfall) "
+                        "(default: %(default)s)")
+    p.add_argument("--tcp-search", action="store_true",
+                   help="TCP: search for the highest good -b rate per MSS instead of one unlimited test")
+    p.add_argument("--tcp-length", default="1K",
+                   help="TCP: iperf3 -l, the write size; iperf3 counts TCP bytes in whole writes "
+                        "(default: %(default)s)")
     p.add_argument("--secs", type=int, default=20, help="length of each test (default: %(default)s)")
     p.add_argument("--start", type=parse_rate, default=parse_rate("20K"),
                    help="first rate tried (default: 20K)")
@@ -344,11 +446,14 @@ def main():
     args = p.parse_args()
 
     try:
-        sizes = [int(s) for s in args.sizes.split(",") if s.strip()]
+        sizes = [int(s) for s in (args.sizes or DEFAULT_SIZES[args.proto]).split(",") if s.strip()]
     except ValueError:
-        p.error("--sizes must be numbers like 758,512,256")
+        p.error(f"--sizes must be numbers like {DEFAULT_SIZES[args.proto]}")
     if not sizes or any(not 1 <= s <= 65507 for s in sizes):
         p.error("--sizes must be 1-65507")
+    if args.tcp_search and args.proto != TCP:
+        p.error("--tcp-search needs --proto tcp")
+    searching = args.proto == UDP or args.tcp_search
     if args.secs < 1:
         p.error("--secs must be at least 1")
     if args.precision <= 1:
@@ -366,11 +471,16 @@ def main():
     if args.dry_run:
         if server_argv:
             print("server: " + shlex.join(server_argv))
+        argv = (lambda size, rate: udp_argv(args, rate, size)) if args.proto == UDP else \
+            (lambda size, rate: tcp_argv(args, size, rate))
         for size in sizes:
+            if not searching:
+                print("  " + shlex.join(argv(size, None)))
+                continue
             rate = args.start
-            print(f"{size} B, doubling until lossy, then bisecting:")
+            print(f"{size} B, doubling until not good, then bisecting:")
             while True:
-                print("  " + shlex.join(udp_argv(args, rate, size)))
+                print("  " + shlex.join(argv(size, rate)))
                 if rate >= args.max:
                     break
                 rate = min(rate * 2, args.max)
@@ -393,8 +503,8 @@ def main():
     try:
         for size in sizes:
             print(f"{size} B:")
-            results[size] = search(udp_test(args, size, out_dir, counter, all_rows),
-                                   args.start, args.max, args.precision)
+            test = make_test(args, size, out_dir, counter, all_rows)
+            results[size] = search(test, args.start, args.max, args.precision) if searching else test()
     except KeyboardInterrupt:
         print("\nInterrupted; results so far:")
     finally:
@@ -404,9 +514,18 @@ def main():
             write_csv(out_dir / "tests.csv", all_rows)
 
     if results:
-        summary = udp_summary(results, args)
-        (out_dir / "summary.txt").write_text(summary + "\n")
-        print(f"\nMax UDP rate with loss <= {args.loss_pct:g}% ({args.secs} s tests):\n")
+        if not searching:
+            title = f"TCP goodput per MSS, no rate limit ({args.secs} s tests):"
+            summary = tcp_sweep_summary(results)
+        elif args.proto == UDP:
+            title = f"Max UDP rate with loss <= {args.loss_pct:g}% ({args.secs} s tests):"
+            summary = search_summary(results, args)
+        else:
+            title = (f"Max TCP rate with retransmits and shortfall <= {args.loss_pct:g}% "
+                     f"({args.secs} s tests):")
+            summary = search_summary(results, args)
+        (out_dir / "summary.txt").write_text(title + "\n\n" + summary + "\n")
+        print(f"\n{title}\n")
         print(summary)
 
 
