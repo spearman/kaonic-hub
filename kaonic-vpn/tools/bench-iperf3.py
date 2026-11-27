@@ -16,6 +16,7 @@ With --tcp-search, runs the same rate search as UDP instead, with `-b`.
     python3 bench-iperf3.py 10.78.188.84 --sizes 758,512,256 --loss-pct 2 --secs 20
     python3 bench-iperf3.py 10.78.188.84 --proto tcp
     python3 bench-iperf3.py 10.78.188.84 --proto tcp --tcp-search
+    python3 bench-iperf3.py 10.78.188.84 --proto tcp --sizes 746 --tcp-windows 2K,4K,8K,16K
     python3 bench-iperf3.py 10.78.188.84 --dry-run        # show the first commands
 
 The client runs on this machine. The server is either already running
@@ -46,6 +47,13 @@ smoothed RTT (mean and max over the test), from Linux. In --tcp-search, a rate
 is good when retransmits stay within --loss-pct and the goodput is within
 --loss-pct of the offered rate: paced by -b, TCP slows down to what the link
 carries rather than losing much.
+
+TCP windows (--tcp-windows): each MSS is tested with each window, passed to
+iperf3 `-w` (the socket buffer sizes on both ends), which caps how much TCP
+keeps in flight. Unlimited, TCP keeps far more in flight than the link's
+bandwidth x delay (about 1.2 KB at 50 kbit/s and 200 ms): the VPN's queues
+fill, the RTT rises, and packets are dropped or retransmitted on timeouts. A
+small window can cut retransmits without costing goodput.
 
 Rates are in bits per second, decimal (20K = 20000, 1.5M = 1500000).
 """
@@ -168,8 +176,9 @@ def udp_argv(args, rate, size):
             "-t", str(args.secs), "-J", "--connect-timeout", "5000"]
 
 
-def tcp_argv(args, size, rate=None):
+def tcp_argv(args, size, rate=None, window=None):
     return (["iperf3", "-c", args.addr, "-p", str(args.port), "-M", str(size), "-l", args.tcp_length]
+            + (["-w", window] if window else [])
             + (["-b", str(rate)] if rate else [])
             + ["-t", str(args.secs), "-J", "--connect-timeout", "5000"])
 
@@ -324,17 +333,18 @@ def tcp_judge(args, row):
     return "good"
 
 
-def make_test(args, size, out_dir, counter, all_rows):
-    """`test(rate) -> row` for one size; rate None is a TCP test with no -b."""
+def make_test(args, size, window, out_dir, counter, all_rows):
+    """`test(rate) -> row` for one size (and TCP window, or None); rate None is a
+    TCP test with no -b."""
     def test(rate=None):
         counter[0] += 1
         n = counter[0]
         if n > 1 and args.gap:
             time.sleep(args.gap)
-        name = f"{n:03d}-{args.proto}-{size}" + (f"-{rate}" if rate else "")
-        argv = udp_argv(args, rate, size) if args.proto == UDP else tcp_argv(args, size, rate)
+        name = f"{n:03d}-{args.proto}-{size}" + (f"-w{window}" if window else "") + (f"-{rate}" if rate else "")
+        argv = udp_argv(args, rate, size) if args.proto == UDP else tcp_argv(args, size, rate, window)
         report, error = run_iperf3(argv, args.secs + TEST_MARGIN_S, out_dir / f"{name}.json")
-        row = {"test": n, "proto": args.proto, "size": size, "rate_bps": rate}
+        row = {"test": n, "proto": args.proto, "size": size, "window": window, "rate_bps": rate}
         if error:
             row.update(status="error", error=error)
         elif args.proto == UDP:
@@ -352,7 +362,8 @@ def make_test(args, size, out_dir, counter, all_rows):
         else:
             figures = (f"retransmits {fmt(row.get('retransmits'), 'd'):>4} ({fmt(row.get('retrans_pct'), '.1f', '%')})"
                        f"  RTT {fmt(row.get('mean_rtt_ms'), '.0f', ' ms'):>7}")
-        print(f"  #{n:<3} {size:>5} B  {offered}received {kbps(row.get('recv_bps')):>8} kbit/s  {figures}"
+        win = f"w {window:>4}  " if window else ""
+        print(f"  #{n:<3} {size:>5} B  {win}{offered}received {kbps(row.get('recv_bps')):>8} kbit/s  {figures}"
               f"  {row['status']}" + (f": {row['error']}" if row.get("error") else ""), flush=True)
         return row
     return test
@@ -367,8 +378,16 @@ def table(head, rows):
     return "\n".join([fmt_row(head), fmt_row(["-" * w for w in widths])] + [fmt_row(r) for r in rows])
 
 
+def with_window(head, rows, keys, windows):
+    """Adds a window column after the first one when windows were swept."""
+    if not windows:
+        return head, rows
+    return ([head[0], "window"] + head[1:],
+            [[r[0], w or ""] + r[1:] for r, (_, w) in zip(rows, keys)])
+
+
 def search_summary(results, args):
-    """One row per size from the rate search: its highest good rate."""
+    """One row per size (and window) from the rate search: its highest good rate."""
     if args.proto == UDP:
         head = ["size B", "max rate kbit/s", "goodput kbit/s", "loss %", "jitter ms", "tests", "note"]
         figures = lambda r: [fmt(r.get("loss_pct"), ".1f"), fmt(r.get("jitter_ms"), ".1f")]
@@ -378,7 +397,7 @@ def search_summary(results, args):
         figures = lambda r: [fmt(r.get("retrans_pct"), ".1f"), fmt(r.get("mean_rtt_ms"), ".0f")]
         not_good = "not good"
     rows = []
-    for size, (good, bad, runs) in results.items():
+    for (size, _), (good, bad, runs) in results.items():
         if good is None:
             note = "no rate down to " + kbps(args.start / MIN_RATE_DIVISOR) + " kbit/s was good"
             rows.append([str(size), "-", "-", "-", "-", str(len(runs)), note])
@@ -386,20 +405,20 @@ def search_summary(results, args):
         note = "good up to --max" if bad is None else f"{not_good} at {kbps(bad)}"
         rows.append([str(size), kbps(good["rate_bps"]), kbps(good["recv_bps"])] + figures(good)
                     + [str(len(runs)), note])
-    return table(head, rows)
+    return table(*with_window(head, rows, results.keys(), args.tcp_windows))
 
 
-def tcp_sweep_summary(results):
-    """One row per MSS from the unlimited TCP tests."""
+def tcp_sweep_summary(results, args):
+    """One row per MSS (and window) from the unlimited TCP tests."""
     head = ["MSS B", "goodput kbit/s", "retransmits", "retransmit %", "mean RTT ms", "max RTT ms", "note"]
     rows = []
-    for size, row in results.items():
+    for (size, _), row in results.items():
         if row["status"] == "error":
             rows.append([str(size), "-", "-", "-", "-", "-", row["error"]])
             continue
         rows.append([str(size), kbps(row["recv_bps"]), fmt(row["retransmits"], "d"), fmt(row["retrans_pct"], ".1f"),
                      fmt(row["mean_rtt_ms"], ".0f"), fmt(row["max_rtt_ms"], ".0f"), ""])
-    return table(head, rows)
+    return table(*with_window(head, rows, results.keys(), args.tcp_windows))
 
 
 def write_csv(path, rows):
@@ -430,6 +449,9 @@ def main():
                         "(default: %(default)s)")
     p.add_argument("--tcp-search", action="store_true",
                    help="TCP: search for the highest good -b rate per MSS instead of one unlimited test")
+    p.add_argument("--tcp-windows", type=lambda s: [w.strip() for w in s.split(",") if w.strip()],
+                   help="TCP: window sizes (iperf3 -w) to test each MSS with, e.g. 2K,4K,8K,16K "
+                        "(default: no -w)")
     p.add_argument("--tcp-length", default="1K",
                    help="TCP: iperf3 -l, the write size; iperf3 counts TCP bytes in whole writes "
                         "(default: %(default)s)")
@@ -453,6 +475,9 @@ def main():
         p.error("--sizes must be 1-65507")
     if args.tcp_search and args.proto != TCP:
         p.error("--tcp-search needs --proto tcp")
+    if args.tcp_windows is not None and (args.proto != TCP or not args.tcp_windows):
+        p.error("--tcp-windows needs --proto tcp and sizes like 2K,4K,8K")
+    windows = args.tcp_windows or [None]
     searching = args.proto == UDP or args.tcp_search
     if args.secs < 1:
         p.error("--secs must be at least 1")
@@ -471,16 +496,16 @@ def main():
     if args.dry_run:
         if server_argv:
             print("server: " + shlex.join(server_argv))
-        argv = (lambda size, rate: udp_argv(args, rate, size)) if args.proto == UDP else \
-            (lambda size, rate: tcp_argv(args, size, rate))
-        for size in sizes:
+        argv = (lambda size, rate, window: udp_argv(args, rate, size)) if args.proto == UDP else \
+            (lambda size, rate, window: tcp_argv(args, size, rate, window))
+        for size, window in [(s, w) for s in sizes for w in windows]:
             if not searching:
-                print("  " + shlex.join(argv(size, None)))
+                print("  " + shlex.join(argv(size, None, window)))
                 continue
             rate = args.start
-            print(f"{size} B, doubling until not good, then bisecting:")
+            print(f"{size} B" + (f", window {window}" if window else "") + ", doubling until not good, then bisecting:")
             while True:
-                print("  " + shlex.join(argv(size, rate)))
+                print("  " + shlex.join(argv(size, rate, window)))
                 if rate >= args.max:
                     break
                 rate = min(rate * 2, args.max)
@@ -501,10 +526,10 @@ def main():
 
     all_rows, results, counter = [], {}, [0]
     try:
-        for size in sizes:
-            print(f"{size} B:")
-            test = make_test(args, size, out_dir, counter, all_rows)
-            results[size] = search(test, args.start, args.max, args.precision) if searching else test()
+        for size, window in [(s, w) for s in sizes for w in windows]:
+            print(f"{size} B" + (f", window {window}" if window else "") + ":")
+            test = make_test(args, size, window, out_dir, counter, all_rows)
+            results[size, window] = search(test, args.start, args.max, args.precision) if searching else test()
     except KeyboardInterrupt:
         print("\nInterrupted; results so far:")
     finally:
@@ -516,7 +541,7 @@ def main():
     if results:
         if not searching:
             title = f"TCP goodput per MSS, no rate limit ({args.secs} s tests):"
-            summary = tcp_sweep_summary(results)
+            summary = tcp_sweep_summary(results, args)
         elif args.proto == UDP:
             title = f"Max UDP rate with loss <= {args.loss_pct:g}% ({args.secs} s tests):"
             summary = search_summary(results, args)
