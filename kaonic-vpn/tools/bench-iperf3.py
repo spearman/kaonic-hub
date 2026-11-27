@@ -55,6 +55,11 @@ bandwidth x delay (about 1.2 KB at 50 kbit/s and 200 ms): the VPN's queues
 fill, the RTT rises, and packets are dropped or retransmitted on timeouts. A
 small window can cut retransmits without costing goodput.
 
+Errors: a test that fails with an iperf3 error (e.g. its control connection
+timed out on the busy VPN) says nothing about the rate, so it is run again, up
+to --retries more times. Only if every attempt fails does the search count the
+rate as not good, and the summary then says "error at" that rate.
+
 Rates are in bits per second, decimal (20K = 20000, 1.5M = 1500000).
 """
 
@@ -335,8 +340,16 @@ def tcp_judge(args, row):
 
 def make_test(args, size, window, out_dir, counter, all_rows):
     """`test(rate) -> row` for one size (and TCP window, or None); rate None is a
-    TCP test with no -b."""
+    TCP test with no -b. A test ending in an iperf3 error is run again, up to
+    --retries more times; every attempt is its own numbered test."""
     def test(rate=None):
+        for attempt in range(args.retries + 1):
+            row = run_once(rate, attempt)
+            if row["status"] != "error":
+                break
+        return row
+
+    def run_once(rate, attempt):
         counter[0] += 1
         n = counter[0]
         if n > 1 and args.gap:
@@ -344,7 +357,8 @@ def make_test(args, size, window, out_dir, counter, all_rows):
         name = f"{n:03d}-{args.proto}-{size}" + (f"-w{window}" if window else "") + (f"-{rate}" if rate else "")
         argv = udp_argv(args, rate, size) if args.proto == UDP else tcp_argv(args, size, rate, window)
         report, error = run_iperf3(argv, args.secs + TEST_MARGIN_S, out_dir / f"{name}.json")
-        row = {"test": n, "proto": args.proto, "size": size, "window": window, "rate_bps": rate}
+        row = {"test": n, "proto": args.proto, "size": size, "window": window, "rate_bps": rate,
+               "attempt": attempt + 1}
         if error:
             row.update(status="error", error=error)
         elif args.proto == UDP:
@@ -363,8 +377,13 @@ def make_test(args, size, window, out_dir, counter, all_rows):
             figures = (f"retransmits {fmt(row.get('retransmits'), 'd'):>4} ({fmt(row.get('retrans_pct'), '.1f', '%')})"
                        f"  RTT {fmt(row.get('mean_rtt_ms'), '.0f', ' ms'):>7}")
         win = f"w {window:>4}  " if window else ""
+        error = ""
+        if row.get("error"):
+            error = f": {row['error']}"
+            if attempt < args.retries:
+                error += f" (retrying, {attempt + 1}/{args.retries})"
         print(f"  #{n:<3} {size:>5} B  {win}{offered}received {kbps(row.get('recv_bps')):>8} kbit/s  {figures}"
-              f"  {row['status']}" + (f": {row['error']}" if row.get("error") else ""), flush=True)
+              f"  {row['status']}{error}", flush=True)
         return row
     return test
 
@@ -391,18 +410,21 @@ def search_summary(results, args):
     if args.proto == UDP:
         head = ["size B", "max rate kbit/s", "goodput kbit/s", "loss %", "jitter ms", "tests", "note"]
         figures = lambda r: [fmt(r.get("loss_pct"), ".1f"), fmt(r.get("jitter_ms"), ".1f")]
-        not_good = "lossy"
     else:
         head = ["MSS B", "max rate kbit/s", "goodput kbit/s", "retransmit %", "mean RTT ms", "tests", "note"]
         figures = lambda r: [fmt(r.get("retrans_pct"), ".1f"), fmt(r.get("mean_rtt_ms"), ".0f")]
-        not_good = "not good"
     rows = []
     for (size, _), (good, bad, runs) in results.items():
         if good is None:
             note = "no rate down to " + kbps(args.start / MIN_RATE_DIVISOR) + " kbit/s was good"
             rows.append([str(size), "-", "-", "-", "-", str(len(runs)), note])
             continue
-        note = "good up to --max" if bad is None else f"{not_good} at {kbps(bad)}"
+        if bad is None:
+            note = "good up to --max"
+        else:
+            # Why the bad rate was not good: lossy, short or error.
+            why = next((r["status"] for r in reversed(runs) if r["rate_bps"] == bad), "not good")
+            note = f"{why} at {kbps(bad)}"
         rows.append([str(size), kbps(good["rate_bps"]), kbps(good["recv_bps"])] + figures(good)
                     + [str(len(runs)), note])
     return table(*with_window(head, rows, results.keys(), args.tcp_windows))
@@ -461,6 +483,8 @@ def main():
     p.add_argument("--max", type=parse_rate, default=parse_rate("2M"), help="highest rate tried (default: 2M)")
     p.add_argument("--precision", type=float, default=1.1,
                    help="stop when the lossy rate is under this times the good one (default: %(default)s)")
+    p.add_argument("--retries", type=int, default=3,
+                   help="times to run a test again when it fails with an iperf3 error (default: %(default)s)")
     p.add_argument("--gap", type=float, default=3,
                    help="seconds between tests, for the VPN's queues to drain (default: %(default)s)")
     p.add_argument("--out", help="results directory (default: iperf3-<proto>-<date>-<time>)")
@@ -481,6 +505,8 @@ def main():
     searching = args.proto == UDP or args.tcp_search
     if args.secs < 1:
         p.error("--secs must be at least 1")
+    if args.retries < 0:
+        p.error("--retries must not be negative")
     if args.precision <= 1:
         p.error("--precision must be above 1")
     if args.start > args.max:
