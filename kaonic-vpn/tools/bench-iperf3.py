@@ -173,22 +173,40 @@ def udp_result(report):
 
 
 def run_iperf3(argv, timeout, json_path):
-    """The parsed JSON report, or (None, error text)."""
+    """The parsed JSON report, or (None, error text).
+
+    Logs every test to `json_path` as valid JSON headed by the exact command:
+    iperf3's own report with "command" and "exit_code" added in front, or, when
+    there is no report, the error and whatever iperf3 printed."""
+    log = {"command": shlex.join(argv), "exit_code": None}
+
+    def done(report, error, stdout="", stderr=""):
+        if report is not None:
+            log.update(report)
+        else:
+            log.update(error=error, stdout=stdout)
+        if stderr:
+            log["stderr"] = stderr
+        json_path.write_text(json.dumps(log, indent=2) + "\n")
+        return report, error
+
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, f"no result within {timeout} s"
+    except subprocess.TimeoutExpired as e:
+        text = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b) or ""
+        return done(None, f"no result within {timeout} s", text(e.stdout), text(e.stderr))
     except FileNotFoundError:
-        return None, f"{argv[0]} not found"
-    json_path.write_text(p.stdout + (("\n" + p.stderr) if p.stderr else ""))
+        return done(None, f"{argv[0]} not found")
+    log["exit_code"] = p.returncode
     try:
         report = json.loads(p.stdout)
     except json.JSONDecodeError:
         last = (p.stderr or p.stdout).strip().splitlines()[-1:] or [f"exit code {p.returncode}"]
-        return None, last[0]
-    if report.get("error"):
-        return None, report["error"]
-    return report, None
+        return done(None, last[0], p.stdout, p.stderr)
+    if not isinstance(report, dict):
+        return done(None, "iperf3 output is not a JSON object", p.stdout, p.stderr)
+    done(report, None, stderr=p.stderr)
+    return (None, report["error"]) if report.get("error") else (report, None)
 
 
 # --- UDP search ----------------------------------------------------------------
