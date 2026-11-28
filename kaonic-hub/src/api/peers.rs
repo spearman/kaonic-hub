@@ -164,13 +164,44 @@ fn mesh(app: &App) -> ApiResult<&Mesh> {
 pub async fn list(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
     let mesh = mesh(&app)?;
     let context = context(&app).await;
-    let peers: Vec<PeerView> = mesh
+    let mut peers: Vec<PeerView> = mesh
         .peers()
         .iter()
         .filter(|peer| peer.id != mesh.identity_hash())
         .map(|peer| view(&app, mesh, peer, &context))
         .collect();
+    // Our admin and the nodes on its list are known before they are heard (or again after a
+    // restart): listed offline, never seen.
+    let mut known: Vec<&String> = context.admin.iter().chain(context.allowlist.iter()).collect();
+    known.sort();
+    known.dedup();
+    for id in known {
+        if id != mesh.identity_hash() && !peers.iter().any(|peer| &peer.id == id) {
+            peers.push(unheard(id, &context));
+        }
+    }
     Ok(no_store(axum::Json(peers)))
+}
+
+/// A node of our network not heard since this hub started.
+fn unheard(id: &str, context: &Context) -> PeerView {
+    PeerView {
+        id: id.to_owned(),
+        codename: String::new(),
+        tag: String::new(),
+        version: String::new(),
+        online: false,
+        first_seen_ts: 0,
+        last_seen_ts: 0,
+        hops: None,
+        via_id: None,
+        rssi: None,
+        bearer: "radio",
+        list: "whitelist",
+        trust: TrustView { network: "ours", is_admin: context.admin.as_deref() == Some(id), provisioning: None },
+        link: LinkView { state: "none", rtt_ms: None, detail: None },
+        tunnel_ip: None,
+    }
 }
 
 /// Tells live subscribers how the peer `id` looks now.
