@@ -197,10 +197,34 @@ pub fn interface_addresses(interface: &str) -> Vec<std::net::IpAddr> {
     interface_networks(interface).into_iter().map(|network| std::net::IpAddr::V4(network.address)).collect()
 }
 
-/// CPU use between two calls, memory, storage and uptime, from /proc and statvfs.
+/// CPU use, memory, storage and uptime, from /proc and statvfs.
 #[derive(Default)]
 pub struct Metrics {
-    last_cpu: std::sync::Mutex<Option<(u64, u64)>>,
+    cpu: std::sync::Mutex<Option<CpuSample>>,
+}
+
+/// The shortest window CPU use is measured over. Reads closer together than this get the
+/// last result: over a few clock ticks the figure is only ever 0, 50 or 100%.
+const CPU_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct CpuSample {
+    at: std::time::Instant,
+    total: u64,
+    idle: u64,
+    percent: f64,
+}
+
+/// The next sample from `last` and the counters read at `at`; `None` keeps `last`.
+fn cpu_step(last: Option<CpuSample>, at: std::time::Instant, total: u64, idle: u64) -> Option<CpuSample> {
+    let Some(last) = last else {
+        return Some(CpuSample { at, total, idle, percent: 0.0 });
+    };
+    if at.saturating_duration_since(last.at) < CPU_WINDOW || total <= last.total {
+        return None;
+    }
+    let busy = 1.0 - idle.saturating_sub(last.idle) as f64 / (total - last.total) as f64;
+    Some(CpuSample { at, total, idle, percent: (100.0 * busy).clamp(0.0, 100.0) })
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -227,18 +251,18 @@ impl Metrics {
             let idle = fields.get(3)? + fields.get(4).copied().unwrap_or(0);
             Some((fields.iter().sum::<u64>(), idle))
         });
-        let cpu_percent = match (
-            cpu,
-            self.last_cpu
-                .lock()
-                .ok()
-                .and_then(|mut last| std::mem::replace(&mut *last, cpu)),
-        ) {
-            (Some((total, idle)), Some((last_total, last_idle))) if total > last_total => {
-                100.0 * (1.0 - (idle - last_idle) as f64 / (total - last_total) as f64)
-            }
-            _ => 0.0,
-        };
+        let cpu_percent = self
+            .cpu
+            .lock()
+            .map(|mut last| {
+                if let Some((total, idle)) = cpu
+                    && let Some(next) = cpu_step(*last, std::time::Instant::now(), total, idle)
+                {
+                    *last = Some(next);
+                }
+                last.map_or(0.0, |sample| sample.percent)
+            })
+            .unwrap_or(0.0);
         let meminfo = device.read("/proc/meminfo").unwrap_or_default();
         let kib = |key: &str| {
             meminfo
@@ -320,6 +344,18 @@ mod tests {
         assert_eq!(device.uptime_secs(), 12345);
         assert_eq!(device.hostname(), "kaonic");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_use_is_measured_over_at_least_a_second() {
+        let start = std::time::Instant::now();
+        let first = cpu_step(None, start, 1000, 900).unwrap();
+        assert_eq!(first.percent, 0.0);
+        // One busy tick a moment later would read 100%: it keeps the last result instead.
+        assert!(cpu_step(Some(first), start + std::time::Duration::from_millis(5), 1001, 900).is_none());
+        let next = cpu_step(Some(first), start + std::time::Duration::from_secs(2), 1200, 1080).unwrap();
+        assert!((next.percent - 10.0).abs() < 1e-9);
+        assert!(cpu_step(Some(next), start + std::time::Duration::from_secs(4), 1200, 1080).is_none());
     }
 }
 
