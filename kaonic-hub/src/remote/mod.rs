@@ -10,6 +10,7 @@ mod node;
 pub mod proto;
 mod pty;
 pub mod stream;
+pub mod transfer;
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use crate::app::App;
 use proto::Message;
 
 /// What fits one radio frame between two hubs.
-const MAX_PACKET: usize = 799;
+pub(crate) const MAX_PACKET: usize = 799;
 
 /// Sends one message to `peer` over its authenticated link; false if there is none.
 pub(crate) async fn send(app: &App, peer: &str, message: &Message) -> bool {
@@ -35,6 +36,15 @@ pub(crate) async fn send(app: &App, peer: &str, message: &Message) -> bool {
 /// Routes remote-management messages from the links to the admin's or the node's side.
 pub fn spawn(app: App) {
     std::sync::LazyLock::force(&node::STARTED);
+    // A node confirms the chunks of a transfer a moment after the last one, not one by one.
+    let acks = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            transfer::flush_ack(&acks).await;
+        }
+    });
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut received = app.links.get().map(|links| links.subscribe());
@@ -63,6 +73,16 @@ pub fn spawn(app: App) {
 async fn on_packet(app: &App, peer: &str, packet: &[u8]) {
     let Ok(frames) = kaonic_mux::parse(packet) else { return };
     for frame in frames {
+        if frame.stream == transfer::STREAM {
+            let Some(transfer) = transfer::Frame::decode(frame.payload) else { continue };
+            if transfer::on_admin_frame(peer, &transfer) {
+                continue;
+            }
+            if crate::api::our_admin(app).await.ok().flatten().as_deref() == Some(peer) {
+                transfer::on_node_frame(app, peer, transfer).await;
+            }
+            continue;
+        }
         if frame.kind != Kind::Control || frame.stream != proto::STREAM {
             continue;
         }

@@ -118,6 +118,44 @@ pub fn finish(app: &App, job: &Job, result: serde_json::Value) -> Job {
     })
 }
 
+/// Jobs asked to stop; the work checks [`is_cancelled`] and ends with [`cancelled`].
+static CANCELLING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Kinds whose work can be stopped part way.
+const CANCELLABLE: [&str; 1] = ["node_update"];
+
+pub fn is_cancelled(job: &Job) -> bool {
+    is_cancelled_id(&job.id)
+}
+
+pub fn is_cancelled_id(id: &str) -> bool {
+    CANCELLING.lock().expect("jobs lock").contains(id)
+}
+
+/// The job stopped as asked.
+pub fn cancelled(app: &App, job: &Job) -> Job {
+    CANCELLING.lock().expect("jobs lock").remove(&job.id);
+    update(app, job.clone(), "cancelled", |job| {
+        job.detail = Some("Cancelled".into());
+        job.error = Some(serde_json::json!({ "code": "cancelled", "message": "Cancelled." }));
+    })
+}
+
+/// `DELETE /jobs/{id}`: asks a job to stop; it ends as `cancelled` once its work has.
+pub async fn cancel(State(app): State<App>, _: crate::auth::Admin, Path(id): Path<String>) -> ApiResult<Response> {
+    let job = app.jobs.get(&id).ok_or_else(|| ApiError::not_found("No such job."))?;
+    if !CANCELLABLE.contains(&job.kind) {
+        return Err(ApiError::conflict("This job cannot be stopped."));
+    }
+    if !matches!(job.state, "queued" | "running") {
+        return Err(ApiError::conflict("This job has ended already."));
+    }
+    CANCELLING.lock().expect("jobs lock").insert(job.id.clone());
+    let state = job.state;
+    let job = update(&app, job, state, |job| job.detail = Some("Stopping".into()));
+    Ok(no_store(axum::Json(job)))
+}
+
 pub fn fail(app: &App, job: &Job, code: &str, message: &str) -> Job {
     update(app, job.clone(), "failed", |job| {
         job.detail = Some(message.to_owned());

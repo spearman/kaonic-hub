@@ -45,7 +45,12 @@ pub(crate) enum Op {
     Gateway { gateway: Value },
     Restart {},
     Reboot {},
-    Update {},
+    /// Install the hub package received by the transfer `transfer` (its id, in hex).
+    Update {
+        transfer: String,
+        #[serde(default)]
+        allow_downgrade: bool,
+    },
     /// Erase the node and return it to setup, so another admin may provision it.
     FactoryReset {},
 }
@@ -208,7 +213,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::Gateway { .. } => "gateway",
         Op::Restart {} => "restart",
         Op::Reboot {} => "reboot",
-        Op::Update {} => "update",
+        Op::Update { .. } => "update",
         Op::FactoryReset {} => "factory_reset",
     }
 }
@@ -272,7 +277,15 @@ async fn run(app: &App, op: Op) -> ApiResult<Value> {
             });
             Ok(json!({}))
         }
-        Op::Update {} => Err(ApiError::unavailable("not_available", "Updating other nodes over the mesh is not available in this release.")),
+        Op::Update { transfer, allow_downgrade } => {
+            let package = super::transfer::received_package(app, &transfer)
+                .ok_or_else(|| ApiError::conflict("The update has not been received on this node."))?;
+            log::warn!("remote: the admin asked to install the hub update it sent ({transfer})");
+            // Through the hub's own update path: the same checks, and the old hub back if the
+            // new one does not come up.
+            let job = app.plugins().installer.update_hub(&package, allow_downgrade, Some("remote-admin")).await.map_err(crate::api::plugins::error)?;
+            Ok(serde_json::to_value(job)?)
+        }
     }
 }
 
