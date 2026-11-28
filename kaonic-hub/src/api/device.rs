@@ -3,18 +3,17 @@
 use std::time::Duration;
 
 use axum::Extension;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use kaonic_store::settings;
 use serde::{Deserialize, Serialize};
 
-use super::account::{CODENAME, NODE_IDENTITY, PasswordBody};
+use super::account::{CODENAME, PasswordBody};
 use super::{Json, Peer, client, no_store};
 use crate::app::App;
 use crate::auth::{self, Admin, Viewer};
 use crate::error::{ApiError, ApiResult};
-use crate::identity::NodeIdentity;
 use crate::{clock, random};
 
 /// The API version this hub serves.
@@ -55,17 +54,11 @@ async fn device_view(app: &App) -> ApiResult<DeviceView> {
         .call(|c| settings::get(c, CODENAME))
         .await?
         .unwrap_or_default();
-    let identity = app
-        .secrets(|keys| {
-            Ok(keys
-                .get(NODE_IDENTITY)
-                .map(|secret| secret.expose().to_vec()))
-        })
-        .await?;
-    let identity_hash = match identity.and_then(|bytes| <[u8; 64]>::try_from(bytes).ok()) {
-        Some(bytes) => NodeIdentity::from_bytes(&bytes).public().hash().to_hex(),
-        None => String::new(),
-    };
+    // A member provisioned over the air keeps its boot identity: the one the mesh uses.
+    let identity_hash = crate::provision::own_identity(app)
+        .await
+        .map(|identity| identity.public().hash().to_hex())
+        .unwrap_or_default();
     Ok(DeviceView {
         serial: app.device.serial(),
         codename,
@@ -249,8 +242,8 @@ pub struct TimeBody {
     now_ms: i64,
 }
 
-/// `PUT /system/time`: sets the clock from the browser. On the admin device it becomes the
-/// network's time.
+/// `PUT /system/time`: sets this device's clock from the browser and saves it. On the admin
+/// device the new time goes to every node at once.
 pub async fn set_time(State(app): State<App>, _: Admin, Json(body): Json<TimeBody>) -> ApiResult<Response> {
     if !crate::timesync::in_range(body.now_ms) {
         return Err(ApiError::field("now_ms", "Send a UTC time between 2026 and 2100, in unix milliseconds."));
@@ -268,6 +261,19 @@ pub async fn set_time(State(app): State<App>, _: Admin, Json(body): Json<TimeBod
     Ok(no_store(axum::Json(crate::timesync::view())))
 }
 
+/// `POST /system/time/sync`: pushes this device's clock to every node with a link, which take
+/// it as set by hand (even when behind theirs) and pass it on.
+pub async fn sync_time(State(app): State<App>, _: Admin) -> ApiResult<Response> {
+    let nodes = crate::timesync::push(&app)
+        .await
+        .ok_or_else(|| ApiError::conflict("This device's clock is not set yet. Set it on the System page first."))?;
+    log::info!("time: pushed to {nodes} node(s)");
+    let now = clock::now();
+    let detail = format!("{nodes} node(s)");
+    app.store.call(move |c| kaonic_store::audit::record(c, now, "admin", "device.time_sync", &detail)).await?;
+    Ok(no_store(axum::Json(serde_json::json!({ "nodes": nodes, "time": crate::timesync::view() }))))
+}
+
 #[derive(Serialize)]
 struct Service {
     unit: &'static str,
@@ -282,39 +288,70 @@ struct Services {
     ports: Vec<()>,
 }
 
+const HUB_UNIT: &str = "kaonic-hub.service";
+
+/// The core units: listed on the System page, and the only ones an admin can restart.
 const CORE: &[(&str, &str)] = &[
-    ("kaonic-hub.service", "Hub"),
+    (HUB_UNIT, "Hub"),
+    ("kaonic-hub-installer.service", "Plugin installer"),
     ("kaonic-commd.service", "Radio control"),
+    ("kaonic-factory.service", "Factory server"),
 ];
+
+async fn service_status(unit: &'static str, name: &'static str) -> Service {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["show", "-p", "ActiveState", "--value", unit])
+        .output()
+        .await;
+    let state = match output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .as_deref()
+    {
+        Ok("active" | "activating" | "reloading") => "active",
+        Ok("failed") => "failed",
+        _ => "inactive",
+    };
+    let version = (unit == HUB_UNIT).then(|| env!("CARGO_PKG_VERSION").to_owned());
+    Service { unit, name, state, version }
+}
 
 pub async fn services(State(_app): State<App>, _: Viewer) -> ApiResult<Response> {
     let mut services = Vec::new();
-    for (unit, name) in CORE {
-        let output = tokio::process::Command::new("systemctl")
-            .args(["show", "-p", "ActiveState", "--value", unit])
-            .output()
-            .await;
-        let state = match output
-            .as_ref()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .as_deref()
-        {
-            Ok("active" | "activating" | "reloading") => "active",
-            Ok("failed") => "failed",
-            _ => "inactive",
-        };
-        let version = (*unit == "kaonic-hub.service").then(|| env!("CARGO_PKG_VERSION").to_owned());
-        services.push(Service {
-            unit,
-            name,
-            state,
-            version,
-        });
+    for &(unit, name) in CORE {
+        services.push(service_status(unit, name).await);
     }
     Ok(no_store(axum::Json(Services {
         services,
         ports: Vec::new(),
     })))
+}
+
+/// `POST /system/services/{unit}/restart`: restarts a core unit and answers with its state
+/// after. The hub answers first and restarts itself half a second later.
+pub async fn restart_service(State(app): State<App>, _: Admin, Path(unit): Path<String>) -> ApiResult<Response> {
+    let &(unit, name) = CORE
+        .iter()
+        .find(|(core, _)| *core == unit)
+        .ok_or_else(|| ApiError::not_found("There is no such core service."))?;
+    let now = clock::now();
+    app.store.call(move |c| kaonic_store::audit::record(c, now, "admin", "service.restart", unit)).await?;
+    log::warn!("services: restarting {unit}");
+    if app.config.dev {
+        return Ok(no_store(axum::Json(service_status(unit, name).await)));
+    }
+    if unit == HUB_UNIT {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = tokio::process::Command::new("systemctl").args(["restart", "--no-block", HUB_UNIT]).status().await;
+        });
+        return Ok(no_store(axum::Json(service_status(unit, name).await)));
+    }
+    let restarted = tokio::process::Command::new("systemctl").args(["restart", unit]).status().await;
+    if !restarted.is_ok_and(|status| status.success()) {
+        log::error!("services: {unit} did not restart");
+    }
+    Ok(no_store(axum::Json(service_status(unit, name).await)))
 }
 
 /// The HTTPS CA, so a browser can trust this device. Public: it is a certificate, not a key.

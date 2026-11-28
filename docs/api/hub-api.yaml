@@ -465,8 +465,9 @@ paths:
       description: >-
         The hub keeps UTC only; the web UI shows it in the browser's time zone. Boards have no
         battery clock: at boot the clock is moved to the last time saved, a guess that is not
-        valid until it is set this boot (from a browser, the admin or a peer over an
-        authenticated link) or kept by NTP.
+        valid until it is set this boot (from a browser or a peer over an authenticated link) or
+        kept by NTP. Nodes send their time on every link when it comes up and each minute; the
+        newest valid time wins (a clock is never stepped back that way).
       x-role: viewer
       responses:
         '200':
@@ -477,9 +478,9 @@ paths:
       operationId: setTime
       summary: Set the clock from the browser (`Date.now()`, UTC).
       description: >-
-        On the admin device this becomes the network's time: the admin sends its time to every
-        linked node each minute, and nodes follow it when off by more than 2 s. On a node, the
-        admin's next time wins. Stored sessions move with the clock, so nobody is signed out.
+        Sets this device's clock and saves it. On the admin device the new time goes to every
+        linked node at once, set by hand (see `POST /system/time/sync`). Stored sessions move
+        with the clock, so nobody is signed out.
         Emits `system`/`time.changed` (a TimeState) when the clock steps or its source changes.
       x-role: admin
       requestBody:
@@ -498,6 +499,27 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/TimeState' } } }
         '422': { $ref: '#/components/responses/Validation' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /system/time/sync:
+    post:
+      tags: [system]
+      operationId: syncTime
+      summary: Push this device's clock to every node.
+      description: >-
+        Sends this device's time to every node with an authenticated link, set by hand: nodes
+        take it even when it is behind theirs (a clock that ran ahead is put right) and pass it
+        on to their own links. Refused while this device's clock is not valid.
+      x-role: admin
+      responses:
+        '200':
+          description: Sent.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes: { type: integer, description: Nodes it was sent to. }
+                  time: { $ref: '#/components/schemas/TimeState' }
+        '409': { description: This device's clock is not valid yet. }
   /system/boot:
     get:
       tags: [system]
@@ -772,7 +794,7 @@ paths:
     post:
       tags: [system]
       operationId: restartService
-      summary: Restart a core service.
+      summary: Restart a core service. The hub answers first, then restarts itself.
       x-role: admin
       parameters:
         - $ref: '#/components/parameters/CoreUnit'
@@ -1062,10 +1084,13 @@ paths:
         `off` takes the band's interface down; the mesh band cannot be switched off.
         With `scope=network` (the Kaonic Admin device, the mesh band only), the configuration is
         sent to every node with an authenticated link and every node, this one included, switches
-        10 s later; a node that hears no other node within 60 s of switching goes back.
+        10 s later (2 s with `now=true`, just long enough for the change to reach every node);
+        a node that hears no other node within 60 s of switching goes back. Each node counts the
+        delay on its own timer, so the switch does not depend on the nodes' clocks.
       x-role: admin
       parameters:
         - { name: scope, in: query, required: false, schema: { type: string, enum: [node, network], default: node } }
+        - { name: now, in: query, required: false, schema: { type: boolean, default: false }, description: 'scope=network: switch at once (in 2 s) rather than in 10 s.' }
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/RadioConfig' } } }
@@ -1499,6 +1524,41 @@ paths:
                   jobs: { type: array, items: { $ref: '#/components/schemas/Job' } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /remote/packages:
+    post:
+      tags: [remote]
+      operationId: uploadRemotePackage
+      summary: Check a hub package and keep it, gzipped, for sending to nodes (node_update).
+      description: The three newest packages are kept. Needs the password again when one is set.
+      x-role: admin
+      x-admin-device: true
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                password: { type: string }
+      responses:
+        '200':
+          description: Kept.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, version, signed, size_bytes, packed_bytes, sha256]
+                properties:
+                  id: { type: string, pattern: '^[0-9a-f]{16}$' }
+                  version: { type: string }
+                  signed: { type: boolean }
+                  size_bytes: { type: integer, description: The package's size. }
+                  packed_bytes: { type: integer, description: What goes over the radio. }
+                  sha256: { type: string, description: Of the gzipped package. }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '422': { $ref: '#/components/responses/Validation' }
   /peers/{peer_id}/remote/device:
     get:
@@ -3125,7 +3185,7 @@ components:
       description: Radio module (a, b) and transceiver (sub-GHz, 2.4 GHz).
     CoreUnit:
       type: string
-      enum: [kaonic-commd.service, kaonic-factory.service, kaonic-hub.service, kaonic-installer.service]
+      enum: [kaonic-commd.service, kaonic-factory.service, kaonic-hub.service, kaonic-hub-installer.service]
     PluginId:
       type: string
       pattern: '^[a-z][a-z0-9-]{0,46}[a-z0-9]$'
@@ -3338,7 +3398,7 @@ components:
       properties:
         now_ms: { type: integer, format: int64, description: 'UTC, unix milliseconds. Convert to local time in the browser.' }
         valid: { type: boolean, description: 'Set this boot or kept by NTP; false while it is only the boot-time guess.' }
-        source: { type: [string, 'null'], enum: [browser, admin, peer, ntp, null], description: Where the valid clock came from; null while not valid. }
+        source: { type: [string, 'null'], enum: [browser, hand, peer, ntp, null], description: 'Where the valid clock came from: this browser, a time set by hand on another node (passed on), the newest time among peers, or NTP; null while not valid.' }
         peer: { type: [string, 'null'], description: 'The peer''s identity hash, for `peer`.' }
         synced_ms: { type: [integer, 'null'], format: int64, description: When it was last set or confirmed (unix ms). }
     SystemMetrics:
@@ -3644,6 +3704,14 @@ components:
           type: array
           items: { type: string, enum: [fcs, cca, frontend, fsk, qpsk, 'off', acceleration, antenna, bandwidth_filter] }
           description: 'Optional settings this hub can change on this band. acceleration, antenna and bandwidth_filter belong to commd and are not offered yet.'
+        tx_power_max:
+          type: object
+          required: [ofdm, qpsk, fsk]
+          description: 'The highest TX power register value (0–31) this board takes on the band, per modulation and rate, as commd reports it for the machine (the hub''s table for the machine when commd cannot be asked). A higher tx_power is refused.'
+          properties:
+            ofdm: { type: array, items: { type: integer, minimum: 0, maximum: 31 }, minItems: 7, maxItems: 7, description: 'By MCS 0 to 6.' }
+            qpsk: { type: array, items: { type: integer, minimum: 0, maximum: 31 }, minItems: 5, maxItems: 5, description: 'By rate mode 0 to 4.' }
+            fsk: { type: array, items: { type: integer, minimum: 0, maximum: 31 }, minItems: 6, maxItems: 6, description: 'By symbol rate: 50, 100, 150, 200, 300, 400 kHz.' }
         pending_switch:
           oneOf:
             - type: 'null'
@@ -4069,11 +4137,14 @@ components:
       oneOf:
         - type: object
           title: NodeUpdate
+          description: 'Sends the hub package uploaded with POST /remote/packages to each node over the radio and installs it. The transfer runs in the background, paced to about half the airtime and paused while someone talks; it resumes where it stopped. The job''s detail gives bytes sent, rate and time left; DELETE /jobs/{id} stops it.'
           additionalProperties: false
-          required: [kind, node_ids]
+          required: [kind, node_ids, package]
           properties:
             kind: { type: string, const: node_update }
             node_ids: { $ref: '#/components/schemas/NodeIds' }
+            package: { type: string, pattern: '^[0-9a-f]{16}$', description: 'The id POST /remote/packages answered.' }
+            allow_downgrade: { type: boolean, default: false }
         - type: object
           title: NodeRestart
           additionalProperties: false
@@ -4664,7 +4735,7 @@ components:
     PttSettings:
       type: object
       description: >-
-        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -45 dBFS with 6 dB hysteresis, 600 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 5 with DTX, no FEC, 0 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
+        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -50 dBFS with 6 dB hysteresis, 200 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 5 with DTX, no FEC, 0 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
       required: [volume, mic_gain, capture_device, playback_device, talk_input, play_on_device, rx_while_tx, auto_arm, squelch_enabled, squelch_open_dbfs, squelch_hysteresis_db, squelch_hangover_ms, squelch_preroll_ms, jitter_target_ms, jitter_max_ms, opus_bitrate_bps, opus_complexity, opus_dtx, opus_fec, opus_packet_loss_pct, opus_cbr, packet_frames, packet_frames_max, packet_align_ldpc, relay, ttl, spectrum_enabled, spectrum_bands]
       properties:
         volume: { type: [integer, 'null'], minimum: 0, maximum: 100, description: 'Speaker volume, % of the sound card''s playback control; re-applied at start. null leaves the card as the system set it.' }

@@ -12,7 +12,7 @@ mod os;
 mod peers;
 mod core_icons;
 mod report;
-mod plugins;
+pub(crate) mod plugins;
 pub mod software;
 mod ptt;
 pub mod radio;
@@ -71,7 +71,9 @@ pub fn router(app: App) -> Router {
         .route("/device/factory-reset", post(device::factory_reset))
         .route("/system/metrics", get(device::metrics))
         .route("/system/time", get(device::time).put(device::set_time))
+        .route("/system/time/sync", post(device::sync_time))
         .route("/system/services", get(device::services))
+        .route("/system/services/{unit}/restart", post(device::restart_service))
         .route("/system/report", get(report::get))
         .route("/ui/pages", get(ui::pages).put(ui::set_pages))
         // A/B boot slots and kernel install
@@ -120,6 +122,7 @@ pub fn router(app: App) -> Router {
         .route("/peers/{peer_id}/remote/shell/ticket", post(remote::shell_ticket))
         .route("/peers/{peer_id}/remote/factory-reset", post(remote::factory_reset))
         .route("/remote/jobs", post(remote::start_jobs))
+        .route("/remote/packages", post(remote::upload_package))
         .route("/bearers", get(peers::bearers))
         .route("/radio/bands", get(radio_bands::list))
         .route("/radio/bands/{band}", get(radio_bands::get).put(radio_bands::put))
@@ -178,7 +181,7 @@ pub fn router(app: App) -> Router {
         .route("/software/core/{id}", post(software::update_launched))
         // jobs and events
         .route("/jobs", get(jobs::list))
-        .route("/jobs/{id}", get(jobs::get_job))
+        .route("/jobs/{id}", get(jobs::get_job).delete(jobs::cancel))
         .route("/events", get(events::socket))
         .fallback(not_here)
         .with_state(app)
