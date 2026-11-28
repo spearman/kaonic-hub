@@ -23,6 +23,8 @@ use kaonic_wifi::wpa;
 use super::{HotspotConfig, Radio, Supplicant};
 
 const CLIENT: &str = "wlan0";
+/// Where the powered-down chip's SDIO host is noted (`driver dir`, then host), to bind it again.
+const WIFI_HOST: &str = "wifi-host";
 const VIRTUAL_AP: &str = "uap0";
 const BRIDGE: &str = "br0";
 const SUPPLICANT_UNIT: &str = "kaonic-hub-wpa";
@@ -213,6 +215,31 @@ impl Radio for LinuxRadio {
         run("systemctl", &["restart", &format!("{HOSTAPD_UNIT}.service")]).map(|_| ())
     }
 
+    /// Off: the chip's SDIO host is unbound, so the MMC core powers the card down (its
+    /// power sequence drops WL_REG_ON and releases the supply). On: the host is bound
+    /// again and the chip comes back with its firmware, in under a second.
+    fn set_power(&mut self, on: bool) -> io::Result<()> {
+        let saved = self.run_dir.join(WIFI_HOST);
+        if on {
+            if !Path::new("/sys/class/net").join(CLIENT).exists() {
+                let text = fs::read_to_string(&saved).map_err(|error| io::Error::other(format!("the Wi-Fi host is not known: {error}")))?;
+                let (driver, host) = text.trim().split_once('\n').ok_or_else(|| io::Error::other("the Wi-Fi host record is damaged"))?;
+                fs::write(Path::new(driver).join("bind"), host)?;
+                wait_for_interface(CLIENT, Duration::from_secs(10))?;
+            }
+            let _ = run("rfkill", &["unblock", "wlan"]);
+            run("ip", &["link", "set", CLIENT, "up"]).map(|_| ())
+        } else {
+            let Some((driver, host)) = sdio_host(CLIENT) else {
+                // Already off (the hub restarted), or no SDIO chip to power down.
+                return Ok(());
+            };
+            fs::write(&saved, format!("{}\n{host}\n", driver.display()))?;
+            let _ = run("ip", &["link", "set", CLIENT, "down"]);
+            fs::write(driver.join("unbind"), &host)
+        }
+    }
+
     fn antenna_supported(&self) -> bool {
         // Only these boards have the antenna switch on gpiochip 8, line 0.
         matches!(
@@ -312,6 +339,27 @@ fn wait_for(path: &Path, timeout: Duration) -> io::Result<()> {
 }
 
 /// Runs a command with a time limit; Err unless it exits 0. Returns its stdout.
+/// The SDIO host the Wi-Fi chip behind `interface` sits on, with its driver's sysfs
+/// directory: the ancestor device that is an MMC host.
+fn sdio_host(interface: &str) -> Option<(PathBuf, String)> {
+    let device = fs::canonicalize(Path::new("/sys/class/net").join(interface).join("device")).ok()?;
+    let host = device.ancestors().find(|dir| dir.join("mmc_host").is_dir())?;
+    let driver = fs::canonicalize(host.join("driver")).ok()?;
+    Some((driver, host.file_name()?.to_string_lossy().into_owned()))
+}
+
+/// Waits until `interface` exists, after its chip was powered on.
+fn wait_for_interface(interface: &str, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !Path::new("/sys/class/net").join(interface).exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!("{interface} did not come back after powering on")));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 fn run(program: &str, args: &[&str]) -> io::Result<String> {
     let mut child = Command::new(program)
         .args(args)
