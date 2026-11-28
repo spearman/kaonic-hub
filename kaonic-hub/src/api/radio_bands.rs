@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use kaonic_mesh::radio_config::{self, BandConfig, Cca, Frontend, Modulation, Switch, SwitchStep, G24_RANGES, SUB_GHZ_RANGES};
+use kaonic_mesh::radio_config::{self, BandConfig, Cca, Frontend, Modulation, Switch, SwitchStep, TxPowerLimits, G24_RANGES, SUB_GHZ_RANGES};
 use kaonic_mesh::settings::RadioSettings;
 use kaonic_mux::{Kind, Message};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ use crate::error::{ApiError, ApiResult};
 pub const STREAM_RADIO: u8 = 4;
 /// How long a network-wide change waits so every node has it before anyone switches.
 const SWITCH_IN: u16 = 10;
+/// "Now": long enough for the change to reach nodes beyond the first hop before the nodes
+/// that relay it move to the new settings.
+const SWITCH_NOW: u16 = 2;
 
 struct Band {
     id: &'static str,
@@ -96,12 +99,36 @@ fn store_key(band: &Band) -> String {
     format!("radio.band.{}", band.interface)
 }
 
+/// The board's TX power limits for `module`: commd's, kept once read (they are the board's);
+/// the hub's table for the machine while commd cannot be asked (an older commd, the emulator).
+pub async fn tx_limits(app: &App, module: usize) -> TxPowerLimits {
+    static KNOWN: Mutex<[Option<TxPowerLimits>; 2]> = Mutex::new([None, None]);
+    if let Some(limits) = KNOWN.lock().ok().and_then(|known| known.get(module).copied().flatten()) {
+        return limits;
+    }
+    if let Some(commd) = app.commd.as_ref()
+        && let Ok(limits) = commd.radio_limits(module).await
+    {
+        if let Ok(mut known) = KNOWN.lock()
+            && let Some(slot) = known.get_mut(module)
+        {
+            *slot = Some(limits);
+        }
+        return limits;
+    }
+    TxPowerLimits::for_machine(app.device.machine().as_deref())
+}
+
+async fn band_limits(app: &App, band: &Band) -> TxPowerLimits {
+    tx_limits(app, usize::from(band.module)).await
+}
+
 /// The saved record, with its TX power brought down to today's limit (records saved before it).
 async fn stored(app: &App, band: &Band) -> Option<BandConfig> {
     let key = store_key(band);
     let text = app.store.call(move |c| kaonic_store::settings::get(c, &key)).await.ok().flatten()?;
     let saved = BandConfig::decode(&text)?;
-    let capped = saved.capped();
+    let capped = saved.capped(&band_limits(app, band).await);
     if capped.tx_power != saved.tx_power {
         log::info!("radio {}: saved TX power {} is above the limit, using {}", band.interface, saved.tx_power, capped.tx_power);
     }
@@ -136,7 +163,7 @@ async fn current(app: &App, band: &Band) -> BandConfig {
     if !emulated(app)
         && let Ok(config) = radio_config::read(&sysfs(band), is_up(band))
     {
-        return config.capped();
+        return config.capped(&band_limits(app, band).await);
     }
     if let Some(config) = stored(app, band).await {
         return config;
@@ -156,7 +183,7 @@ fn ip_link(interface: &str, up: bool) -> std::io::Result<()> {
 
 /// Validates, applies, saves and tells the mesh and commd.
 async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Option<FilterChoice>) -> ApiResult<()> {
-    let problems = config.validate(ranges(band));
+    let problems = config.validate(ranges(band), &band_limits(app, band).await);
     if !problems.is_empty() {
         return Err(ApiError::invalid(problems));
     }
@@ -166,6 +193,13 @@ async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Optio
     }
     if config.modulation == Modulation::Off {
         super::radio_test::stop_band(band.id);
+    }
+    // The mesh keeps its radio on what it was told: tell it first, and put the old settings
+    // back if the radio refuses the new ones.
+    let mesh = app.mesh.as_ref().filter(|_| is_mesh);
+    let previous = mesh.and_then(|mesh| mesh.radio_settings());
+    if let Some(mesh) = mesh {
+        mesh.set_radio_settings(config.to_settings());
     }
     if !emulated(app) {
         let written = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<&'static str>> {
@@ -180,8 +214,17 @@ async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Optio
             Ok(written)
         })
         .await
-        .map_err(|_| ApiError::internal())?
-        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, "radio_rejected", format!("The radio refused the setting: {error}.")))?;
+        .map_err(|_| ApiError::internal())
+        .and_then(|result| result.map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, "radio_rejected", format!("The radio refused the setting: {error}."))));
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                if let Some(mesh) = mesh {
+                    mesh.set_radio_settings(previous);
+                }
+                return Err(error);
+            }
+        };
         if !written.is_empty() {
             log::info!("radio {}: set {}", band.interface, written.join(", "));
         }
@@ -191,9 +234,6 @@ async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Optio
     app.store.call(move |c| kaonic_store::settings::set(c, &key, &text)).await?;
     if let Some(filter) = filter {
         store_filter(app, band, filter).await?;
-    }
-    if is_mesh && let Some(mesh) = &app.mesh {
-        mesh.set_radio_settings(config.to_settings());
     }
     push_filter(app, band).await;
     Ok(())
@@ -464,6 +504,10 @@ fn rx_packets(app: &App) -> u64 {
     app.mesh.as_ref().map_or(0, |mesh| mesh.counters().rx_packets)
 }
 
+fn limits_view(limits: &TxPowerLimits) -> Value {
+    json!({ "ofdm": limits.ofdm, "qpsk": limits.qpsk, "fsk": limits.fsk })
+}
+
 async fn band_view(app: &App, band: &'static Band) -> Value {
     let config = current(app, band).await;
     let is_mesh = mesh_band(app).is_some_and(|mesh| std::ptr::eq(mesh, band));
@@ -495,6 +539,7 @@ async fn band_view(app: &App, band: &'static Band) -> Value {
         "used_by": used_by,
         "last_rssi": if is_mesh { app.mesh.as_ref().and_then(|mesh| mesh.counters().last_rssi) } else { None },
         "capabilities": ["fcs", "cca", "frontend", "fsk", "qpsk", "off"],
+        "tx_power_max": limits_view(&band_limits(app, band).await),
         "pending_switch": pending,
         "test": super::radio_test::view_of(band.id),
     });
@@ -625,6 +670,9 @@ fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
 #[serde(deny_unknown_fields)]
 pub struct ScopeQuery {
     scope: Option<String>,
+    /// For `scope=network`: switch at once rather than in [`SWITCH_IN`].
+    #[serde(default)]
+    now: bool,
 }
 
 #[derive(Serialize)]
@@ -651,14 +699,16 @@ pub async fn put(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>
             if !crate::provision::is_admin_device(&app).await {
                 return Err(ApiError::forbidden("not_admin_device", "Only the Kaonic Admin device can change the radio of every node."));
             }
-            let problems = config.validate(ranges(band));
+            // Against this board's limits; every node caps the change to its own as well.
+            let problems = config.validate(ranges(band), &band_limits(&app, band).await);
             if !problems.is_empty() {
                 return Err(ApiError::invalid(problems));
             }
             if config.modulation == Modulation::Off {
                 return Err(ApiError::field("modulation", "The mesh band cannot be switched off."));
             }
-            let message = radio_config::encode_switch(SWITCH_IN, &config);
+            let switch_in = if query.now { SWITCH_NOW } else { SWITCH_IN };
+            let message = radio_config::encode_switch(switch_in, &config);
             let mut queue = std::collections::VecDeque::from([Message { kind: Kind::Control, stream: STREAM_RADIO, payload: message }]);
             let (Some(packet), _) = kaonic_mux::pack(&mut queue, 799) else { return Err(ApiError::internal()) };
             let mut nodes = 0;
@@ -669,8 +719,8 @@ pub async fn put(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>
                     }
                 }
             }
-            let at_ts_ms = schedule(band, now, config);
-            log::info!("radio: the mesh band changes on {nodes} node(s) and here in {SWITCH_IN} s");
+            let at_ts_ms = schedule(band, now, config, switch_in);
+            log::info!("radio: the mesh band changes on {nodes} node(s) and here in {switch_in} s");
             let audit_detail = format!("{} on {nodes} node(s)", band.interface);
             let stamp = crate::clock::now();
             let _ = app.store.call(move |c| kaonic_store::audit::record(c, stamp, "admin", "radio.switch", &audit_detail)).await;
@@ -739,9 +789,9 @@ pub(crate) async fn all_bands(app: &App) -> Vec<Value> {
     bands
 }
 
-fn schedule(band: &'static Band, previous: BandConfig, next: BandConfig) -> i64 {
-    let at = Instant::now() + Duration::from_secs(u64::from(SWITCH_IN));
-    let at_ts_ms = crate::clock::now_ms() + i64::from(SWITCH_IN) * 1000;
+fn schedule(band: &'static Band, previous: BandConfig, next: BandConfig, switch_in: u16) -> i64 {
+    let at = Instant::now() + Duration::from_secs(u64::from(switch_in));
+    let at_ts_ms = crate::clock::now_ms() + i64::from(switch_in) * 1000;
     *PENDING.lock().expect("radio pending lock") = Some(Pending { band, switch: Switch::new(previous, next, at), at_ts_ms, switched_unix: None, rx_at_switch: None });
     at_ts_ms
 }
@@ -797,9 +847,10 @@ async fn on_message(app: &App, peer: &str, packet: &[u8]) {
         }
         let Some((in_secs, config)) = radio_config::decode_switch(frame.payload) else { continue };
         // An admin on older software may ask for more power than this node allows.
-        let config = config.capped();
         let Some(band) = mesh_band(app) else { continue };
-        if !config.validate(ranges(band)).is_empty() || config.modulation == Modulation::Off {
+        let limits = band_limits(app, band).await;
+        let config = config.capped(&limits);
+        if !config.validate(ranges(band), &limits).is_empty() || config.modulation == Modulation::Off {
             log::warn!("radio: ignored an invalid radio change from the admin");
             continue;
         }

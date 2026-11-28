@@ -1,5 +1,5 @@
 //! A small client for commd: read and set each radio's sub-GHz filter, and read each
-//! module's default frequency settings for the board.
+//! module's default frequency settings and transmit power limits for the board.
 //!
 //! Speaks commd's control protocol over UDP (`127.0.0.1:9090`), written here so the hub does
 //! not build commd's crates.
@@ -175,6 +175,31 @@ impl Commd {
                 let spacing_hz = reader.uint()?;
                 let channel = u16::try_from(reader.uint()?).map_err(|_| Error::Protocol)?;
                 Ok(DefaultConfig { freq_hz, spacing_hz, channel })
+            }
+            ("Error", false) => Err(Error::Refused),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    /// The highest TX power the module's board takes, per modulation. An older commd does
+    /// not know the message; its silence does not stop the other requests.
+    pub async fn radio_limits(&self, module: usize) -> Result<crate::radio_config::TxPowerLimits, Error> {
+        // GetRadioLimitsRequest { module }
+        let mut request = Vec::new();
+        variant(&mut request, "GetRadioLimitsRequest");
+        array(&mut request, 1);
+        uint(&mut request, module as u64);
+        let reply = self.request_with(&request, false).await?;
+        let mut reader = Reader(&reply);
+        let (name, value) = reader.variant()?;
+        match (name.as_str(), value) {
+            ("GetRadioLimitsResponse", true) => {
+                // GetRadioLimitsResponse { module, ofdm_tx_power, qpsk_tx_power, fsk_tx_power }
+                if reader.array()? != 4 {
+                    return Err(Error::Protocol);
+                }
+                reader.uint()?;
+                Ok(crate::radio_config::TxPowerLimits { ofdm: reader.powers()?, qpsk: reader.powers()?, fsk: reader.powers()? })
             }
             ("Error", false) => Err(Error::Refused),
             _ => Err(Error::Protocol),
@@ -378,6 +403,23 @@ impl Reader<'_> {
         u32::try_from(self.uint()?).map_err(|_| Error::Protocol)
     }
 
+    /// A TX power register value, 0 to 31.
+    fn power(&mut self) -> Result<u8, Error> {
+        u8::try_from(self.uint()?).ok().filter(|power| *power <= crate::radio_config::TX_POWER_REGISTER_MAX).ok_or(Error::Protocol)
+    }
+
+    /// A table of TX power values, one per rate: exactly `N` of them.
+    fn powers<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        if self.array()? != N {
+            return Err(Error::Protocol);
+        }
+        let mut powers = [0u8; N];
+        for power in &mut powers {
+            *power = self.power()?;
+        }
+        Ok(powers)
+    }
+
     fn option_u8(&mut self) -> Result<Option<u8>, Error> {
         if self.peek() == Some(0xc0) {
             self.byte()?;
@@ -492,6 +534,24 @@ impl FakeCommd {
                     None => string(&mut reply, "Error"),
                 }
             }
+            Ok((name, true)) if name == "GetRadioLimitsRequest" => {
+                let module = reader.array().and_then(|_| reader.uint()).ok().map(|module| module as usize);
+                match module.filter(|module| *module < selected.len()) {
+                    Some(module) => {
+                        // Lower than the hub's own table, so a test sees whose limits apply.
+                        variant(&mut reply, "GetRadioLimitsResponse");
+                        array(&mut reply, 4);
+                        uint(&mut reply, module as u64);
+                        for table in [&[22, 22, 22, 22, 20, 18, 16][..], &[17, 17, 17, 16, 16], &[15; 6]] {
+                            array(&mut reply, table.len());
+                            for &power in table {
+                                uint(&mut reply, power);
+                            }
+                        }
+                    }
+                    None => string(&mut reply, "Error"),
+                }
+            }
             Ok((name, true)) if name == "SetFilterRequest" => {
                 let request = reader.array().and_then(|_| Ok((reader.uint()? as usize, reader.option_u8()?)));
                 match request {
@@ -600,6 +660,9 @@ mod tests {
         assert_eq!(fake.selected.lock().unwrap()[1], None);
         assert_eq!(commd.default_config(0).await.unwrap(), DefaultConfig { freq_hz: 433_920_000, spacing_hz: 200_000, channel: 0 });
         assert!(matches!(commd.default_config(5).await, Err(Error::Refused)));
+        let limits = commd.radio_limits(1).await.unwrap();
+        assert_eq!(limits, crate::radio_config::TxPowerLimits { ofdm: [22, 22, 22, 22, 20, 18, 16], qpsk: [17, 17, 17, 16, 16], fsk: [15; 6] });
+        assert!(matches!(commd.radio_limits(5).await, Err(Error::Refused)));
 
         // Nobody there: unreachable, and not asked again for a while.
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -613,6 +676,35 @@ mod tests {
         let older = Commd::new(silent.local_addr().unwrap());
         assert!(matches!(older.default_config(0).await, Err(Error::Unreachable)));
         assert!(older.quiet_until.lock().unwrap().is_none());
+    }
+
+    /// kaonic-ctrl pins the limits messages to these bytes.
+    #[test]
+    fn the_limits_messages_are_encoded_as_commd_expects() {
+        let mut get = Vec::new();
+        variant(&mut get, "GetRadioLimitsRequest");
+        array(&mut get, 1);
+        uint(&mut get, 1);
+        let mut expected = vec![0x81, 0xb5];
+        expected.extend_from_slice(b"GetRadioLimitsRequest");
+        expected.extend_from_slice(&[0x91, 0x01]);
+        assert_eq!(get, expected);
+
+        let mut reply = vec![0x81, 0xb6];
+        reply.extend_from_slice(b"GetRadioLimitsResponse");
+        reply.extend_from_slice(&[0x94, 0x00, 0x97, 25, 25, 25, 25, 23, 21, 19]);
+        reply.extend_from_slice(&[0x95, 20, 20, 20, 20, 20, 0x96, 20, 20, 20, 20, 20, 20]);
+        let mut reader = Reader(&reply);
+        assert_eq!(reader.variant().unwrap(), ("GetRadioLimitsResponse".to_owned(), true));
+        assert_eq!(reader.array().unwrap(), 4);
+        reader.uint().unwrap();
+        assert_eq!(reader.powers::<7>().unwrap(), [25, 25, 25, 25, 23, 21, 19]);
+        assert_eq!(reader.powers::<5>().unwrap(), [20; 5]);
+        // A table of the wrong length is refused.
+        assert!(reader.powers::<5>().is_err());
+        // Above the register's range is refused, never taken as a limit.
+        assert!(Reader(&[32]).power().is_err());
+        assert_eq!(Reader(&[31]).power().unwrap(), 31);
     }
 
     /// kaonic-ctrl pins `GetDefaultRadioConfigRequest { module: 1 }` to these bytes.

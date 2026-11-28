@@ -23,22 +23,56 @@ pub const G24_RANGES: [(u64, u64); 1] = [(2_400_000_000, 2_483_500_000)];
 const EDD_US_MAX: u32 = 8064;
 const BACKOFF_US_MAX: u32 = 2000;
 const SPACING_MAX: u32 = 6_375_000;
-/// The TX power register goes to 31; the hub allows less on the modulations that run at high
-/// duty (a safe starting point agreed for the boards' amplifier): OFDM 25, O-QPSK and FSK 20.
+/// The TX power register goes to 31.
 pub const TX_POWER_REGISTER_MAX: u8 = 31;
-pub const TX_POWER_MAX_OFDM: u8 = 25;
-pub const TX_POWER_MAX_QPSK: u8 = 20;
-pub const TX_POWER_MAX_FSK: u8 = 20;
+/// MR-OFDM MCS 0 to 6.
+pub const OFDM_MCS_COUNT: usize = 7;
+/// MR-O-QPSK rate modes 0 to 4.
+pub const QPSK_RATE_MODE_COUNT: usize = 5;
+/// MR-FSK symbol rates 0 to 5 (50 to 400 ksymbol/s).
+pub const FSK_SYMBOL_RATE_COUNT: usize = 6;
+/// The default OFDM MCS: QPSK 1/2, at the full transmit power.
+pub const DEFAULT_OFDM_MCS: u8 = 3;
 
-/// The highest TX power register value the hub sets with this modulation.
-pub fn max_tx_power(modulation: Modulation) -> u8 {
-    match modulation {
-        Modulation::Ofdm { .. } => TX_POWER_MAX_OFDM,
-        Modulation::Qpsk { .. } => TX_POWER_MAX_QPSK,
-        Modulation::Fsk { .. } => TX_POWER_MAX_FSK,
-        // Off sends nothing; the register keeps whatever it had.
-        Modulation::Off => TX_POWER_REGISTER_MAX,
+/// The highest TX power register value a board's amplifier takes, per modulation and rate.
+/// commd reports each module's (and caps what it sets); the hub's table for the machine stands
+/// in while commd cannot be asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxPowerLimits {
+    /// OFDM by MCS.
+    pub ofdm: [u8; OFDM_MCS_COUNT],
+    /// O-QPSK by rate mode.
+    pub qpsk: [u8; QPSK_RATE_MODE_COUNT],
+    /// FSK by symbol rate.
+    pub fsk: [u8; FSK_SYMBOL_RATE_COUNT],
+}
+
+impl TxPowerLimits {
+    /// Kaonic 1S: OFDM 25 at every MCS, O-QPSK and FSK 20.
+    pub const KAONIC_1S: Self = Self { ofdm: [25; OFDM_MCS_COUNT], qpsk: [20; QPSK_RATE_MODE_COUNT], fsk: [20; FSK_SYMBOL_RATE_COUNT] };
+    /// Kaonic 1X: OFDM 25, backed off for 16-QAM so it stays linear; O-QPSK and FSK 20.
+    pub const KAONIC_1X: Self = Self { ofdm: [25, 25, 25, 25, 23, 21, 19], qpsk: [20; QPSK_RATE_MODE_COUNT], fsk: [20; FSK_SYMBOL_RATE_COUNT] };
+
+    /// The table for the machine named in `/etc/kaonic/kaonic_machine`.
+    pub fn for_machine(machine: Option<&str>) -> Self {
+        if crate::settings::is_kaonic1x(machine) { Self::KAONIC_1X } else { Self::KAONIC_1S }
     }
+
+    /// The highest TX power register value with this modulation.
+    pub fn max(&self, modulation: Modulation) -> u8 {
+        match modulation {
+            Modulation::Ofdm { mcs, .. } => rate(&self.ofdm, mcs),
+            Modulation::Qpsk { mode, .. } => rate(&self.qpsk, mode),
+            Modulation::Fsk { srate, .. } => rate(&self.fsk, srate),
+            // Off sends nothing; the register keeps whatever it had.
+            Modulation::Off => TX_POWER_REGISTER_MAX,
+        }
+    }
+}
+
+/// The limit at `index`; out of range (refused by validation anyway), the lowest.
+fn rate(limits: &[u8], index: u8) -> u8 {
+    limits.get(usize::from(index)).copied().unwrap_or_else(|| limits.iter().copied().min().unwrap_or(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,8 +129,9 @@ impl BandConfig {
         self.frequency_hz + u64::from(self.channel) * u64::from(self.channel_spacing_hz)
     }
 
-    /// Problems by field, empty when the driver will accept it on a band covering `ranges`.
-    pub fn validate(&self, ranges: &[(u64, u64)]) -> Vec<(&'static str, String)> {
+    /// Problems by field, empty when the driver will accept it on a band covering `ranges` and
+    /// the board's amplifier takes its power.
+    pub fn validate(&self, ranges: &[(u64, u64)], limits: &TxPowerLimits) -> Vec<(&'static str, String)> {
         let mut problems = Vec::new();
         let mhz = |hz: u64| format!("{:.3} MHz", hz as f64 / 1e6);
         let centre = self.centre_hz();
@@ -107,15 +142,15 @@ impl BandConfig {
         if self.channel_spacing_hz == 0 || self.channel_spacing_hz > SPACING_MAX {
             problems.push(("channel_spacing_hz", format!("Use 1 Hz to {} kHz.", SPACING_MAX / 1000)));
         }
-        let max_power = max_tx_power(self.modulation);
+        let max_power = limits.max(self.modulation);
         if self.tx_power > max_power {
             problems.push(("tx_power", format!("Use 0 to {max_power} with this modulation.")));
         }
         match self.modulation {
             Modulation::Off => {}
             Modulation::Ofdm { mcs, opt } => {
-                if mcs > 6 {
-                    problems.push(("modulation.mcs", "Use MCS 0 to 6.".into()));
+                if usize::from(mcs) >= OFDM_MCS_COUNT {
+                    problems.push(("modulation.mcs", format!("Use MCS 0 to {}.", OFDM_MCS_COUNT - 1)));
                 }
                 if opt > 3 {
                     problems.push(("modulation.option", "Use option 1 to 4.".into()));
@@ -125,13 +160,13 @@ impl BandConfig {
                 if fchip > 3 {
                     problems.push(("modulation.chip_rate_khz", "Use 100, 200, 1000 or 2000.".into()));
                 }
-                if mode > 4 {
-                    problems.push(("modulation.rate_mode", "Use 0 to 4.".into()));
+                if usize::from(mode) >= QPSK_RATE_MODE_COUNT {
+                    problems.push(("modulation.rate_mode", format!("Use 0 to {}.", QPSK_RATE_MODE_COUNT - 1)));
                 }
             }
             Modulation::Fsk { srate, midx, mord, bt, preamble, .. } => {
-                if srate > 5 {
-                    problems.push(("modulation.symbol_rate", "Use index 0 to 5.".into()));
+                if usize::from(srate) >= FSK_SYMBOL_RATE_COUNT {
+                    problems.push(("modulation.symbol_rate", format!("Use index 0 to {}.", FSK_SYMBOL_RATE_COUNT - 1)));
                 }
                 if midx > 7 {
                     problems.push(("modulation.modulation_index", "Use index 0 to 7.".into()));
@@ -210,8 +245,8 @@ impl BandConfig {
 
     /// The same with the TX power brought down to the modulation's limit (records saved before
     /// the limits, or a driver set by something else).
-    pub fn capped(mut self) -> Self {
-        self.tx_power = self.tx_power.min(max_tx_power(self.modulation));
+    pub fn capped(mut self, limits: &TxPowerLimits) -> Self {
+        self.tx_power = self.tx_power.min(limits.max(self.modulation));
         self
     }
 
@@ -234,7 +269,7 @@ impl BandConfig {
             frequency_hz: if sub_ghz { 869_535_000 } else { 2_450_000_000 },
             channel: if sub_ghz { 11 } else { 5 },
             channel_spacing_hz: 200_000,
-            modulation: Modulation::Ofdm { mcs: 6, opt: 0 },
+            modulation: Modulation::Ofdm { mcs: DEFAULT_OFDM_MCS, opt: 0 },
             tx_power: if sub_ghz { 10 } else { 6 },
             fcs: false,
             cca: Cca { enabled: true, threshold_dbm: -80, listen_us: 0, retries: 96, backoff_us: 500 },
@@ -410,33 +445,48 @@ impl Switch {
 mod tests {
     use super::*;
 
+    const LIMITS: TxPowerLimits = TxPowerLimits::KAONIC_1S;
+
     fn sample() -> BandConfig {
         BandConfig::default_for(true)
     }
 
     #[test]
     fn tx_power_is_limited_by_modulation() {
-        let power = |modulation, tx_power| BandConfig { modulation, tx_power, ..sample() }.validate(&SUB_GHZ_RANGES).iter().any(|(field, _)| *field == "tx_power");
-        let ofdm = Modulation::Ofdm { mcs: 6, opt: 0 };
+        let power = |modulation, tx_power| BandConfig { modulation, tx_power, ..sample() }.validate(&SUB_GHZ_RANGES, &LIMITS).iter().any(|(field, _)| *field == "tx_power");
+        let ofdm = Modulation::Ofdm { mcs: 3, opt: 0 };
+        let qam = Modulation::Ofdm { mcs: 6, opt: 0 };
         let qpsk = Modulation::Qpsk { fchip: 2, mode: 2 };
         let fsk = Modulation::Fsk { srate: 3, midx: 3, mord: 0, bt: 0, fec: false, dw: true, preamble: 8 };
         assert!(!power(ofdm, 25));
         assert!(power(ofdm, 26));
+        // The 1S takes its full power at every MCS; the 1X backs 16-QAM off.
+        assert!(!power(qam, 25));
+        let x = TxPowerLimits::for_machine(Some("stm32mp1-kaonic1x-r09"));
+        assert_eq!(x, TxPowerLimits::KAONIC_1X);
+        assert_eq!(BandConfig { modulation: qam, tx_power: 25, ..sample() }.capped(&x).tx_power, 19);
+        assert!(BandConfig { modulation: qam, tx_power: 20, ..sample() }.validate(&SUB_GHZ_RANGES, &x).iter().any(|(field, _)| *field == "tx_power"));
+        assert_eq!(TxPowerLimits::for_machine(Some("stm32mp1-kaonic1s-r30")), TxPowerLimits::KAONIC_1S);
+        // O-QPSK by rate mode, FSK by symbol rate.
+        let rates = TxPowerLimits { ofdm: [25; OFDM_MCS_COUNT], qpsk: [20, 20, 20, 18, 18], fsk: [20, 20, 20, 20, 17, 16] };
+        assert_eq!(rates.max(Modulation::Qpsk { fchip: 0, mode: 0 }), 20);
+        assert_eq!(rates.max(Modulation::Qpsk { fchip: 0, mode: 4 }), 18);
+        assert_eq!(rates.max(Modulation::Fsk { srate: 5, midx: 3, mord: 0, bt: 0, fec: false, dw: true, preamble: 8 }), 16);
         assert!(!power(qpsk, 20));
         assert!(power(qpsk, 21));
         assert!(!power(fsk, 20));
         assert!(power(fsk, 21));
         // Saved before the limits: brought down, not refused.
-        assert_eq!(BandConfig { modulation: ofdm, tx_power: 31, ..sample() }.capped().tx_power, 25);
-        assert_eq!(BandConfig { modulation: qpsk, tx_power: 31, ..sample() }.capped().tx_power, 20);
-        assert_eq!(BandConfig { modulation: fsk, tx_power: 31, ..sample() }.capped().tx_power, 20);
-        assert_eq!(BandConfig { modulation: qpsk, tx_power: 7, ..sample() }.capped().tx_power, 7);
+        assert_eq!(BandConfig { modulation: ofdm, tx_power: 31, ..sample() }.capped(&LIMITS).tx_power, 25);
+        assert_eq!(BandConfig { modulation: qpsk, tx_power: 31, ..sample() }.capped(&LIMITS).tx_power, 20);
+        assert_eq!(BandConfig { modulation: fsk, tx_power: 31, ..sample() }.capped(&LIMITS).tx_power, 20);
+        assert_eq!(BandConfig { modulation: qpsk, tx_power: 7, ..sample() }.capped(&LIMITS).tx_power, 7);
     }
 
     #[test]
     fn defaults_are_valid_and_out_of_band_is_refused() {
-        assert!(sample().validate(&SUB_GHZ_RANGES).is_empty());
-        assert!(BandConfig::default_for(false).validate(&G24_RANGES).is_empty());
+        assert!(sample().validate(&SUB_GHZ_RANGES, &LIMITS).is_empty());
+        assert!(BandConfig::default_for(false).validate(&G24_RANGES, &LIMITS).is_empty());
     }
 
     #[test]
@@ -444,25 +494,25 @@ mod tests {
         let fallback = RadioSettings::sub_ghz_default_for(Some("stm32mp1-kaonic1x-r09"));
         let x = BandConfig { frequency_hz: fallback.frequency_hz, channel: fallback.channel, ..BandConfig::default_for(true) };
         assert_eq!(x.centre_hz(), 433_920_000);
-        assert!(x.validate(&SUB_GHZ_RANGES).is_empty(), "{:?}", x.validate(&SUB_GHZ_RANGES));
+        assert!(x.validate(&SUB_GHZ_RANGES, &LIMITS).is_empty(), "{:?}", x.validate(&SUB_GHZ_RANGES, &LIMITS));
         let mesh = RadioSettings::sub_ghz_default_for(Some("stm32mp1-kaonic1x-r09"));
-        assert_eq!((mesh.centre_hz(), mesh.ofdm_mcs, mesh.tx_power), (433_920_000, 6, 10));
+        assert_eq!((mesh.centre_hz(), mesh.ofdm_mcs, mesh.tx_power), (433_920_000, DEFAULT_OFDM_MCS, 10));
         assert_eq!(RadioSettings::sub_ghz_default_for(Some("stm32mp1-kaonic1s-r30")), RadioSettings::sub_ghz_default());
         let mut wrong = sample();
         wrong.frequency_hz = 600_000_000;
-        let problems = wrong.validate(&SUB_GHZ_RANGES);
+        let problems = wrong.validate(&SUB_GHZ_RANGES, &LIMITS);
         assert_eq!(problems[0].0, "frequency_hz");
         // The channel moves the centre: base in range, centre past the top.
         let mut far = sample();
         far.frequency_hz = 1_019_000_000;
         far.channel = 10;
-        assert!(!far.validate(&SUB_GHZ_RANGES).is_empty());
+        assert!(!far.validate(&SUB_GHZ_RANGES, &LIMITS).is_empty());
         let mut bad = sample();
         bad.modulation = Modulation::Fsk { srate: 6, midx: 8, mord: 2, bt: 4, fec: false, dw: true, preamble: 0 };
         bad.cca.threshold_dbm = 10;
         bad.cca.backoff_us = 5000;
         bad.tx_power = 40;
-        let fields: Vec<&str> = bad.validate(&SUB_GHZ_RANGES).into_iter().map(|(field, _)| field).collect();
+        let fields: Vec<&str> = bad.validate(&SUB_GHZ_RANGES, &LIMITS).into_iter().map(|(field, _)| field).collect();
         for expected in ["tx_power", "modulation.symbol_rate", "modulation.preamble", "cca.threshold_dbm", "cca.backoff_us"] {
             assert!(fields.contains(&expected), "{expected} in {fields:?}");
         }
@@ -497,7 +547,7 @@ mod tests {
             std::fs::write(dir.join(name), format!("{value}\n")).unwrap();
         }
         std::fs::write(dir.join("modulation"), "ofdm\n").unwrap();
-        std::fs::write(dir.join("ofdm/mcs"), "6\n").unwrap();
+        std::fs::write(dir.join("ofdm/mcs"), "3\n").unwrap();
         std::fs::write(dir.join("ofdm/opt"), "0\n").unwrap();
         assert_eq!(read(&dir, true).unwrap(), sample());
         assert_eq!(read(&dir, false).unwrap().modulation, Modulation::Off);

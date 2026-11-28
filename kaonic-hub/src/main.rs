@@ -430,6 +430,7 @@ async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioS
         .await
         .ok()
         .flatten();
+    let limits = kaonic_hub::api::radio_bands::tx_limits(app, usize::from(iface.ends_with("_b"))).await;
     let parsed = stored.as_deref().and_then(|text| {
         let fields: Vec<u64> = text
             .split(',')
@@ -446,14 +447,16 @@ async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioS
         else {
             return None;
         };
+        let (ofdm_mcs, ofdm_opt) = (u8::try_from(ofdm_mcs).ok()?, u8::try_from(ofdm_opt).ok()?);
+        let limit = limits.max(kaonic_mesh::radio_config::Modulation::Ofdm { mcs: ofdm_mcs, opt: ofdm_opt });
         Some(kaonic_mesh::settings::RadioSettings {
             frequency_hz,
             channel: u16::try_from(channel).ok()?,
             channel_spacing_hz,
-            ofdm_mcs: u8::try_from(ofdm_mcs).ok()?,
-            ofdm_opt: u8::try_from(ofdm_opt).ok()?,
-            // Saved before the OFDM limit: brought down to it.
-            tx_power: u8::try_from(tx_power).ok()?.min(kaonic_mesh::radio_config::TX_POWER_MAX_OFDM),
+            ofdm_mcs,
+            ofdm_opt,
+            // Saved before the limits for its MCS: brought down to them.
+            tx_power: u8::try_from(tx_power).ok()?.min(limit),
         })
     });
     let settings = match parsed {

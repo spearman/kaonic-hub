@@ -23,7 +23,7 @@ pub struct RadioSettings {
 impl RadioSettings {
     /// The sub-GHz settings fielded nodes use.
     pub fn sub_ghz_default() -> Self {
-        Self { frequency_hz: 869_535_000, channel: 11, channel_spacing_hz: 200_000, ofdm_mcs: 6, ofdm_opt: 0, tx_power: 10 }
+        Self { frequency_hz: 869_535_000, channel: 11, channel_spacing_hz: 200_000, ofdm_mcs: crate::radio_config::DEFAULT_OFDM_MCS, ofdm_opt: 0, tx_power: 10 }
     }
 
     /// The sub-GHz default for a board, by its Yocto machine (`stm32mp1-kaonic1x-r09`): the
@@ -115,7 +115,8 @@ pub fn sysfs_dir(iface: &str) -> PathBuf {
 
 /// Writes every setting that differs from what the driver has. Returns the names written.
 pub fn apply(dir: &Path, settings: &RadioSettings) -> io::Result<Vec<&'static str>> {
-    if settings.ofdm_mcs > 6 || settings.tx_power > crate::radio_config::TX_POWER_MAX_OFDM {
+    // Only the register's range: the board's limit is applied before this (and commd caps too).
+    if usize::from(settings.ofdm_mcs) >= crate::radio_config::OFDM_MCS_COUNT || settings.tx_power > crate::radio_config::TX_POWER_REGISTER_MAX {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "radio setting out of range"));
     }
     let mut written = Vec::new();
@@ -150,14 +151,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("channel")).unwrap(), "11");
         assert!(apply(&dir, &want).unwrap().is_empty());
         assert!(apply(&dir, &RadioSettings { tx_power: 40, ..want }).is_err());
-        assert!(apply(&dir, &RadioSettings { tx_power: 26, ..want }).is_err());
+        assert!(apply(&dir, &RadioSettings { tx_power: 32, ..want }).is_err());
         assert_eq!(read(&dir).unwrap(), want);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn airtime_follows_the_bit_rate() {
-        let fast = RadioSettings::sub_ghz_default();
+        let fast = RadioSettings { ofdm_mcs: 6, ..RadioSettings::sub_ghz_default() };
         assert_eq!(fast.bit_rate(), Some(2_400_000));
         // 300 bytes at 2.4 Mbit/s is 1 ms, plus the preamble.
         assert_eq!(fast.airtime_us(300), 1000 + 1080);
