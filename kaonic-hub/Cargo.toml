@@ -1,6 +1,6 @@
 [package]
 name = "kaonic-hub"
-version = "0.3.1"
+version = "0.3.2"
 description = "The Kaonic hub service: web UI, API, Wi-Fi and trust for a Kaonic device."
 edition.workspace = true
 rust-version.workspace = true
