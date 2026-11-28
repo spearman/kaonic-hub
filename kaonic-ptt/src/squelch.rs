@@ -38,7 +38,7 @@ pub struct SquelchConfig {
 impl Default for SquelchConfig {
     /// The plugin's defaults.
     fn default() -> Self {
-        Self { open_dbfs: -45.0, hysteresis_db: 6.0, hangover_ms: 600, preroll_ms: 120 }
+        Self { open_dbfs: -50.0, hysteresis_db: 6.0, hangover_ms: 200, preroll_ms: 120 }
     }
 }
 
