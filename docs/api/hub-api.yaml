@@ -4735,7 +4735,7 @@ components:
     PttSettings:
       type: object
       description: >-
-        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -50 dBFS with 6 dB hysteresis, 200 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 5 with DTX, no FEC, 0 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
+        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -30 dBFS with 6 dB hysteresis, 200 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 5 with DTX, no FEC, 0 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
       required: [volume, mic_gain, capture_device, playback_device, talk_input, play_on_device, rx_while_tx, auto_arm, squelch_enabled, squelch_open_dbfs, squelch_hysteresis_db, squelch_hangover_ms, squelch_preroll_ms, jitter_target_ms, jitter_max_ms, opus_bitrate_bps, opus_complexity, opus_dtx, opus_fec, opus_packet_loss_pct, opus_cbr, packet_frames, packet_frames_max, packet_align_ldpc, relay, ttl, spectrum_enabled, spectrum_bands]
       properties:
         volume: { type: [integer, 'null'], minimum: 0, maximum: 100, description: 'Speaker volume, % of the sound card''s playback control; re-applied at start. null leaves the card as the system set it.' }

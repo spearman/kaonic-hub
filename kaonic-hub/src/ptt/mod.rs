@@ -1585,7 +1585,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!((settings.volume, settings.mic_gain, settings.talk_input), (None, None, TalkInput::Device));
         assert!(settings.auto_arm && settings.squelch_enabled && settings.armed());
-        assert_eq!((settings.squelch_open_dbfs, settings.squelch_hysteresis_db, settings.squelch_hangover_ms, settings.squelch_preroll_ms), (-50.0, 6.0, 200, 120));
+        assert_eq!((settings.squelch_open_dbfs, settings.squelch_hysteresis_db, settings.squelch_hangover_ms, settings.squelch_preroll_ms), (-30.0, 6.0, 200, 120));
         assert_eq!((settings.jitter_target_ms, settings.jitter_max_ms), (120, 320));
         assert_eq!((settings.opus_bitrate_bps, settings.opus_complexity, settings.opus_dtx, settings.opus_fec, settings.opus_cbr), (20_000, 5, true, false, false));
         assert_eq!((settings.packet_frames, settings.packet_frames_max, settings.packet_align_ldpc), (4, 8, true));
