@@ -30,6 +30,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 /// a body sent one byte at a time cannot hold a connection.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// An OS image is hundreds of megabytes, also over a slow link.
+const IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Updating the installer, commd or the factory server: the upload, up to two minutes for the
 /// new one to come up, and putting the old one back if it does not.
 const CORE_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -163,7 +165,15 @@ pub fn peer_uid(stream: &tokio::net::UnixStream) -> Option<u32> {
 
 /// Ends a request that takes too long, reading its body included.
 async fn deadline(request: Request, next: axum::middleware::Next) -> Response {
-    let (method, path) = (request.method(), request.uri().path());
+    let limit = limit(request.method(), request.uri().path());
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => ApiError::new(StatusCode::REQUEST_TIMEOUT, "timeout", "The request took too long.").into_response(),
+    }
+}
+
+/// How long a request may take: longer for the uploads, by what they carry.
+fn limit(method: &axum::http::Method, path: &str) -> Duration {
     let upload = (method == axum::http::Method::PUT && path.ends_with("/ptt/test/wav"))
         || (method == axum::http::Method::POST && path.ends_with("/system/boot/kernel/upload"))
         // A package: upload, unpack, install, and wait for it to start.
@@ -172,16 +182,14 @@ async fn deadline(request: Request, next: axum::middleware::Next) -> Response {
         || (method == axum::http::Method::POST
             && ["/api/v1/plugin-check", "/api/v1/software/hub"].iter().any(|upload| path.ends_with(upload)));
     let core_update = method == axum::http::Method::POST && (path.ends_with("/api/v1/software/installer") || path.starts_with("/api/v1/software/core/"));
-    let limit = if core_update {
+    if method == axum::http::Method::POST && path.ends_with("/system/os/upload") {
+        IMAGE_UPLOAD_TIMEOUT
+    } else if core_update {
         CORE_UPDATE_TIMEOUT
     } else if upload {
         UPLOAD_TIMEOUT
     } else {
         REQUEST_TIMEOUT
-    };
-    match tokio::time::timeout(limit, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => ApiError::new(StatusCode::REQUEST_TIMEOUT, "timeout", "The request took too long.").into_response(),
     }
 }
 
@@ -288,6 +296,15 @@ pub fn redirect_router() -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_os_image_upload_gets_far_longer_than_other_requests() {
+        use axum::http::Method;
+        assert_eq!(super::limit(&Method::POST, "/api/v1/system/os/upload"), super::IMAGE_UPLOAD_TIMEOUT);
+        assert_eq!(super::limit(&Method::DELETE, "/api/v1/system/os/upload"), super::REQUEST_TIMEOUT);
+        assert_eq!(super::limit(&Method::POST, "/api/v1/software/hub"), super::UPLOAD_TIMEOUT);
+        assert_eq!(super::limit(&Method::GET, "/api/v1/system/os"), super::REQUEST_TIMEOUT);
+    }
+
     use super::*;
 
     #[test]
