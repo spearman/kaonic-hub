@@ -167,6 +167,21 @@ pub async fn get(State(app): State<App>, _: Viewer) -> ApiResult<Response> {
     Ok(no_store(axum::Json(view(&app).await)))
 }
 
+/// An upload's claim on the store, given back when dropped while still held.
+struct Claim(bool);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if self.0 {
+            with_store(|store| {
+                if store.upload.as_ref().is_some_and(|upload| matches!(upload.stage, Stage::Uploading)) {
+                    store.upload = None;
+                }
+            });
+        }
+    }
+}
+
 fn busy(stage: &Stage) -> bool {
     matches!(stage, Stage::Uploading | Stage::Checking { .. } | Stage::Installing { .. })
 }
@@ -196,7 +211,12 @@ pub async fn upload(State(app): State<App>, _: Admin, headers: HeaderMap, mut bo
     if !claimed {
         return Err(ApiError::conflict("An update is already being uploaded, checked or installed."));
     }
-    let forget = || with_store(|store| store.upload = None);
+    // Gives the claim back however this ends, also when the browser drops the connection.
+    let mut claim = Claim(true);
+    let mut forget = || {
+        claim.0 = false;
+        with_store(|store| store.upload = None)
+    };
     let path = bundle_path(&app);
     let _ = std::fs::remove_file(&path);
     if let Err(error) = std::fs::create_dir_all(dir(&app)) {
@@ -246,6 +266,7 @@ pub async fn upload(State(app): State<App>, _: Admin, headers: HeaderMap, mut bo
             return Err(error);
         }
     };
+    claim.0 = false;
     with_store(|store| store.upload = Some(Upload { stage: Stage::Checking { job: job.id.clone() }, size: length, uploaded_ts: clock::now() }));
     log::info!("os: an update of {length} bytes was uploaded; checking it");
     let (worker_app, running, machine) = (app.clone(), job.clone(), app.device.machine());

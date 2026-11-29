@@ -949,3 +949,35 @@ async fn telemetry_records_between_start_and_stop_and_downloads_as_a_file() {
     assert_eq!(file.len() as u64, body["bytes"].as_u64().unwrap());
 }
 
+
+/// A request body that never sends anything.
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn an_os_upload_dropped_half_way_leaves_room_for_the_next() {
+    let mut hub = self::hub("os-upload-dropped");
+    hub.set_up().await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/system/os/upload")
+        .header(header::HOST, "kaonic.local")
+        .header(header::ORIGIN, "https://kaonic.local")
+        .header(header::COOKIE, hub.cookie.clone().unwrap())
+        .header("x-kaonic-csrf", hub.csrf.clone().unwrap())
+        .header(header::CONTENT_LENGTH, "1000")
+        .body(Body::new(Stalled))
+        .unwrap();
+    let upload = hub.router.clone().oneshot(request);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(300), upload).await.is_err(), "the upload waits for its body");
+    let (status, os) = hub.get("/api/v1/system/os").await;
+    assert_eq!((status, &os["update"]), (StatusCode::OK, &Value::Null), "{os}");
+}
