@@ -40,6 +40,13 @@ const SEGMENTS: usize = 3;
 /// drops the next if it starts at once (measured on boards: 21-38 % of frames sent back to back
 /// were lost, 3-5 % with 15 ms or more between them).
 const FRAME_GUARD: Duration = Duration::from_millis(8);
+/// Quiet time after a received frame before sending anything but voice: the sender of that frame
+/// is just back from transmitting, and its radio misses a frame that starts within about 10 ms
+/// (an answer such as a link proof or a keepalive reply).
+const ANSWER_GUARD: Duration = Duration::from_millis(15);
+/// Random extra wait on top of `ANSWER_GUARD`, several frames long: nodes that heard the same
+/// frame would otherwise all start at the same instant and collide.
+const ANSWER_JITTER: Duration = Duration::from_millis(10);
 const REASSEMBLY_QUEUE: usize = 32;
 /// Frames waiting for the decode thread; more are dropped (the radio outran the CPU).
 const DECODE_QUEUE: usize = 64;
@@ -152,6 +159,8 @@ impl RadioInterface {
         let (rx_channel, mut tx_channel) = context.channel.split();
         let cancel = context.cancel;
 
+        // When the radio last finished hearing a frame, for ANSWER_GUARD.
+        let last_heard = Arc::new(Mutex::new(tokio::time::Instant::now()));
         // Frames go to a decode thread; what it decodes goes straight to the transport.
         let (heard_tx, heard_rx) = std::sync::mpsc::sync_channel::<Heard>(DECODE_QUEUE);
         {
@@ -170,6 +179,7 @@ impl RadioInterface {
         let receive = {
             let socket = socket.clone();
             let counters = counters.clone();
+            let last_heard = last_heard.clone();
             let cancel = cancel.clone();
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; FRAME_SIZE];
@@ -190,6 +200,7 @@ impl RadioInterface {
                             continue;
                         }
                     };
+                    *last_heard.lock().expect("last heard lock") = tokio::time::Instant::now();
                     let heard = Heard { bytes: buffer[..length].to_vec(), rssi: socket.last_rssi(), now: now_ms() };
                     if heard_tx.try_send(heard).is_err() {
                         counters.lock().expect("counters lock").rx_queue_drops += 1;
@@ -260,8 +271,17 @@ impl RadioInterface {
                 let info = PacketInfo::of(&message.packet, length);
                 let count = encoded.len();
                 let mut sent = 0;
+                // Voice answers nobody and must not fall behind the talker it relays.
+                let answers = class_of(&message.packet) != 0;
                 for (index, frame) in encoded.iter().enumerate() {
                     tokio::time::sleep_until(quiet_until).await;
+                    // Read once: frames heard during the wait do not extend it, so a busy channel
+                    // cannot keep this node from sending.
+                    let clear = *last_heard.lock().expect("last heard lock") + ANSWER_GUARD;
+                    if answers && tokio::time::Instant::now() < clear {
+                        let jitter = Duration::from_micros(rand::random::<u64>() % (ANSWER_JITTER.as_micros() as u64 + 1));
+                        tokio::time::sleep_until(clear + jitter).await;
+                    }
                     let started = tokio::time::Instant::now();
                     let airtime_us = airtime(frame.as_slice().len());
                     quiet_until = started + Duration::from_micros(airtime_us) + FRAME_GUARD;
