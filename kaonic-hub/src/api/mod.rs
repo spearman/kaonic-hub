@@ -35,7 +35,7 @@ use axum::{Extension, Router};
 use serde::de::DeserializeOwned;
 
 pub use account::{BOOT_IDENTITY, NODE_IDENTITY, TRUST_ALLOWLIST, TRUST_OWN, TRUST_ROOT};
-pub use account::{become_member, ensure_codename, node_info, our_admin};
+pub use account::{become_member, ensure_codename, is_set_up, node_info, our_admin};
 pub(crate) use device::schedule_factory_reset;
 pub use jobs::Jobs;
 pub use network::state as network_state;

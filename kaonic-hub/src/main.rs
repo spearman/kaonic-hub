@@ -338,6 +338,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         (false, Some(identity)) => start_mesh(app, identity, &args).await,
         _ => app,
     };
+    wifi_off_once(&app).await;
     background(app.clone());
     kaonic_hub::provision::serve(app.clone());
     kaonic_hub::api::boot::after_start();
@@ -388,6 +389,35 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     kaonic_hub::api::software::report_ready(&app);
     server::https(TcpListener::bind(args.https).await?, router, tls.config, gate).await;
     Ok(())
+}
+
+/// Temporary: a device updated to 0.3.4 or later turns its Wi-Fi client and hotspot off on its
+/// first start, so the module is powered off. Done once; either can be turned on again afterwards.
+/// A device not set up yet is new, not updated: its Wi-Fi is left alone (setup may need it).
+async fn wifi_off_once(app: &App) {
+    const DONE: &str = "migration.wifi_off_0_3_4";
+    let done = app.store.call(|c| kaonic_store::settings::get_bool(c, DONE, false)).await.unwrap_or(true);
+    if done {
+        return;
+    }
+    match kaonic_hub::api::is_set_up(app).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = app.store.call(|c| kaonic_store::settings::set_bool(c, DONE, true)).await;
+            return;
+        }
+        // Not known: decided at the next start.
+        Err(_) => return,
+    }
+    let client = app.wifi.set_client(false).await;
+    let hotspot = app.wifi.set_hotspot_on(false).await;
+    match (client, hotspot) {
+        (Ok(_), Ok(_)) => {
+            log::info!("wifi: turned off once after the update");
+            let _ = app.store.call(|c| kaonic_store::settings::set_bool(c, DONE, true)).await;
+        }
+        (client, hotspot) => log::warn!("wifi: could not turn off after the update (client {:?}, hotspot {:?}); trying again next start", client.err(), hotspot.err()),
+    }
 }
 
 /// Starts Reticulum on the radio. Without a radio the hub still runs; the mesh pages say so.
