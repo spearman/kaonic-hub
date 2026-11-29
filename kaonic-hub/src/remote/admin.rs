@@ -16,8 +16,12 @@ use crate::app::App;
 use crate::error::{ApiError, ApiResult};
 use crate::server::ws_send;
 
-/// A request is sent again after this long without an answer...
+/// A request is sent again after this long without an answer, then after twice as long, up
+/// to `RETRY_MAX`...
 const RETRY: Duration = Duration::from_secs(3);
+const RETRY_MAX: Duration = Duration::from_secs(8);
+/// No send with less than this left before `TIMEOUT`.
+const LAST_SEND_MIN: Duration = Duration::from_secs(2);
 /// ...until this long has passed. Two hops on a busy radio can take seconds.
 pub const TIMEOUT: Duration = Duration::from_secs(24);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -127,12 +131,21 @@ pub async fn request(app: &App, peer: &str, op: Value) -> ApiResult<Value> {
     let (sender, mut answer) = oneshot::channel();
     let entry = PendingEntry::insert((peer.to_owned(), req), sender);
     let started = Instant::now();
+    let mut backoff = kaonic_mesh::backoff::Backoff::new(RETRY, RETRY_MAX);
     let outcome = loop {
         super::send(app, peer, &Message::Request { req, op: op.clone() }).await;
-        match tokio::time::timeout(RETRY, &mut answer).await {
+        let wait = backoff.next_wait().min(TIMEOUT.saturating_sub(started.elapsed()));
+        match tokio::time::timeout(wait, &mut answer).await {
             Ok(Ok(answer)) => break Some(answer),
             Ok(Err(_)) => break None,
-            Err(_) if started.elapsed() + RETRY > TIMEOUT => break None,
+            Err(_) if started.elapsed() >= TIMEOUT => break None,
+            // Too little time for another send to be answered: wait for the earlier ones.
+            Err(_) if TIMEOUT.saturating_sub(started.elapsed()) < LAST_SEND_MIN => {
+                break match tokio::time::timeout(TIMEOUT.saturating_sub(started.elapsed()), &mut answer).await {
+                    Ok(Ok(answer)) => Some(answer),
+                    _ => None,
+                };
+            }
             Err(_) => log::debug!("remote: no answer from {peer} yet; asking again"),
         }
     };

@@ -13,6 +13,7 @@
 //! - [`log_limit`]: a log line written at most once per interval.
 
 pub mod announce;
+pub mod backoff;
 pub mod commd;
 pub mod group;
 pub mod iface;

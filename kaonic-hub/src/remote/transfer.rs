@@ -40,8 +40,10 @@ const WINDOW: usize = 16;
 /// The node confirms after this many chunks, or after `ACK_DELAY` without one.
 const ACK_EVERY: u32 = 8;
 const ACK_DELAY: Duration = Duration::from_millis(300);
-/// A chunk not confirmed for this long is sent again.
+/// A chunk not confirmed for this long is sent again; twice as long after each resend
+/// without progress, up to `RTO_MAX`.
 const RTO: Duration = Duration::from_millis(2500);
+const RTO_MAX: Duration = Duration::from_secs(20);
 /// The share of the airtime a transfer may use.
 const AIRTIME_SHARE: f64 = 0.5;
 /// Airtime per byte when the radio's bit rate is not known: about 100 kbit/s.
@@ -466,11 +468,15 @@ pub enum Outcome {
 struct Window {
     acked: Vec<bool>,
     in_flight: HashMap<u32, Instant>,
+    /// Rounds of resends without a new confirmation: each doubles the wait. One fade makes
+    /// several chunks go again, but counts once.
+    resends: u32,
+    last_round: Option<Instant>,
 }
 
 impl Window {
     fn new(count: u32) -> Self {
-        Self { acked: vec![false; count as usize], in_flight: HashMap::new() }
+        Self { acked: vec![false; count as usize], in_flight: HashMap::new(), resends: 0, last_round: None }
     }
 
     fn apply(&mut self, base: u32, bitmap: u64) {
@@ -484,7 +490,17 @@ impl Window {
             }
         }
         let acked = &self.acked;
+        let before = self.in_flight.len();
         self.in_flight.retain(|index, _| !acked[*index as usize]);
+        if self.in_flight.len() < before {
+            self.resends = 0;
+            self.last_round = None;
+        }
+    }
+
+    /// How long a chunk waits for its confirmation before it goes again.
+    fn rto(&self) -> Duration {
+        kaonic_mesh::backoff::Backoff::nth(RTO, RTO_MAX, self.resends + 1)
     }
 
     /// The next chunk to send: one in flight past `rto` first, else the first not sent.
@@ -586,7 +602,7 @@ pub async fn push(app: &App, node: &str, package: &Outgoing, cancelled: &(dyn Fn
             wait(&mut statuses, &mut pending, Duration::from_millis(200)).await;
             continue;
         }
-        let Some(index) = window.next(Instant::now(), RTO) else {
+        let Some(index) = window.next(Instant::now(), window.rto()) else {
             wait(&mut statuses, &mut pending, Duration::from_millis(100)).await;
             continue;
         };
@@ -598,7 +614,11 @@ pub async fn push(app: &App, node: &str, package: &Outgoing, cancelled: &(dyn Fn
             wait(&mut statuses, &mut pending, Duration::from_secs(2)).await;
             continue;
         }
-        window.in_flight.insert(index, Instant::now());
+        let now = Instant::now();
+        if window.in_flight.insert(index, now).is_some() && window.last_round.is_none_or(|at| now.duration_since(at) >= window.rto()) {
+            window.resends = window.resends.saturating_add(1);
+            window.last_round = Some(now);
+        }
         // Paced to the share: the chunk's airtime, stretched so the rest stays free.
         let airtime = app.mesh.as_ref().and_then(|mesh| mesh.radio_settings()).map_or(length as u64 * NOMINAL_US_PER_BYTE, |settings| settings.airtime_us(length));
         tokio::time::sleep(Duration::from_micros((airtime as f64 / AIRTIME_SHARE) as u64)).await;

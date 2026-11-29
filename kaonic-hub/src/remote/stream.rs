@@ -13,8 +13,10 @@ const PER_POLL: usize = 1;
 const WINDOW: usize = 8 * CHUNK;
 /// Bytes waiting to be sent: past this, the writer must wait (backpressure).
 pub const CAPACITY: usize = 64 * 1024;
-/// Sent again after this long without an acknowledgement...
+/// Sent again after this long without an acknowledgement, twice as long after each repeat
+/// without progress, up to `RTO_MAX`...
 const RTO: Duration = Duration::from_millis(1000);
+const RTO_MAX: Duration = Duration::from_secs(8);
 /// ...or as soon as an acknowledgement this long after a send shows nothing new arrived:
 /// the receiver acknowledges what it has as data comes in, so a gap shows at once.
 const REPEAT_ACK: Duration = Duration::from_millis(250);
@@ -31,6 +33,8 @@ pub struct ByteStream {
     received: u32,
     /// An acknowledgement the other side has not had yet.
     ack_owed: bool,
+    /// Timeouts in a row without progress: each doubles the wait.
+    timeouts: u32,
 }
 
 impl ByteStream {
@@ -64,6 +68,7 @@ impl ByteStream {
         }
         self.out.drain(..acked);
         self.base = ack;
+        self.timeouts = 0;
         if self.sent.wrapping_sub(self.base) as usize > self.out.len() {
             self.sent = self.base;
         }
@@ -97,9 +102,10 @@ impl ByteStream {
     /// timeout, or an empty one when only an acknowledgement is owed. Each is (offset, bytes).
     pub fn poll(&mut self, now: Instant) -> Vec<(u32, Vec<u8>)> {
         let in_flight = self.sent.wrapping_sub(self.base) as usize;
-        if in_flight > 0 && self.last_send.is_some_and(|sent| now.duration_since(sent) >= RTO) {
+        if in_flight > 0 && self.last_send.is_some_and(|sent| now.duration_since(sent) >= kaonic_mesh::backoff::Backoff::nth(RTO, RTO_MAX, self.timeouts + 1)) {
             // Go back: send again from the last acknowledged byte.
             self.sent = self.base;
+            self.timeouts = self.timeouts.saturating_add(1);
         }
         let mut out = Vec::new();
         // One chunk per call: the caller polls on a short clock, so frames go out spaced, not
