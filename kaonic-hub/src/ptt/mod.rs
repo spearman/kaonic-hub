@@ -474,6 +474,15 @@ enum Command {
     Settings,
 }
 
+/// A voice packet's header for telemetry: who, which burst and frames, and what became of it.
+fn packet_event(kind: &str, packet: &Packet, hops: Option<u8>, outcome: &str) -> Value {
+    let hex: String = packet.talker.iter().map(|byte| format!("{byte:02x}")).collect();
+    json!({
+        "kind": kind, "talker": hex, "burst": packet.burst, "seq": packet.seq, "counter": packet.counter, "frames": packet.frames.len(),
+        "epoch": packet.epoch, "ttl": packet.ttl, "flags": packet.flags, "end": packet.is_end(), "hops": hops, "outcome": outcome,
+    })
+}
+
 /// A microphone test's recording, measured.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct MicLevels {
@@ -1189,6 +1198,7 @@ impl Engine {
             audible_gaps: record.continuity.audible,
             depth_ms: record.continuity.depth(),
         };
+        crate::telemetry::event(|| json!({ "kind": "ptt.burst", "burst": &view }));
         let mut snapshot = self.ptt.snapshot.lock().expect("ptt snapshot lock");
         if snapshot.recent.len() == RECENT {
             snapshot.recent.pop_back();
@@ -1205,6 +1215,7 @@ impl Engine {
             kaonic_ptt::sign_admin(&mut packet, key);
         }
         self.relay.on_sent(&packet, Instant::now());
+        crate::telemetry::event(|| packet_event("ptt.tx", &packet, None, "sent"));
         let Some(group) = &self.group else { return };
         if group.send(&packet.encode()).await {
             self.ptt.snapshot.lock().expect("ptt snapshot lock").stats.tx_packets += 1;
@@ -1384,10 +1395,14 @@ impl Engine {
         // Copies relayed by several nodes are dropped first, before any signature check.
         match self.relay.on_heard(&packet, now, roll()) {
             Heard::New => {}
-            Heard::Duplicate | Heard::Own => return,
+            heard @ (Heard::Duplicate | Heard::Own) => {
+                crate::telemetry::event(|| packet_event("ptt.rx", &packet, Some(message.hops), if heard == Heard::Own { "own" } else { "duplicate" }));
+                return;
+            }
         }
         let key = (packet.talker, packet.burst);
         let verdict = self.gate.check(&packet, now);
+        crate::telemetry::event(|| packet_event("ptt.rx", &packet, Some(message.hops), if verdict == Verdict::Refused { "refused" } else { "taken" }));
         if verdict == Verdict::Refused {
             // Neither played nor relayed, and forgotten, so the genuine packet still counts.
             self.relay.forget(&packet);

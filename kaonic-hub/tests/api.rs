@@ -919,3 +919,33 @@ async fn the_event_log_shows_its_newest_lines_and_downloads_with_the_report() {
     let (_, device) = hub.get("/api/v1/device").await;
     assert!(device["ptt_key"].is_null(), "{device}");
 }
+
+#[tokio::test]
+async fn telemetry_records_between_start_and_stop_and_downloads_as_a_file() {
+    let mut hub = self::hub("telemetry");
+    let dir = std::env::temp_dir().join(format!("kh-api-{}-telemetry-run", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    kaonic_hub::telemetry::init(&dir);
+    hub.set_up().await;
+    let (status, body) = hub.get("/api/v1/system/telemetry").await;
+    assert_eq!((status, body["state"].as_str(), body["max_secs"].as_u64()), (StatusCode::OK, Some("idle"), Some(1800)));
+    let (status, _, _) = hub.send("GET", "/api/v1/system/telemetry/download", None, false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = hub.write("POST", "/api/v1/system/telemetry/start", json!({})).await;
+    assert_eq!((status, body["state"].as_str()), (StatusCode::OK, Some("recording")), "{body}");
+    let (status, _) = hub.write("POST", "/api/v1/system/telemetry/start", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    kaonic_hub::telemetry::event(|| json!({ "kind": "test" }));
+    let (status, body) = hub.write("POST", "/api/v1/system/telemetry/stop", json!({})).await;
+    assert_eq!((status, body["state"].as_str(), body["reason"].as_str()), (StatusCode::OK, Some("stopped"), Some("stopped")), "{body}");
+    assert!(body["records"].as_u64().unwrap() >= 3, "{body}");
+
+    let (status, _, headers) = hub.send("GET", "/api/v1/system/telemetry/download", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap().contains(".ktl"));
+    let file = std::fs::read(dir.join("telemetry.ktl")).unwrap();
+    assert_eq!(&file[..5], b"KTL1\x01");
+    assert_eq!(file.len() as u64, body["bytes"].as_u64().unwrap());
+}
+

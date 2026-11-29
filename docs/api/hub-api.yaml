@@ -773,6 +773,61 @@ paths:
             text/plain: { schema: { type: string } }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /system/telemetry:
+    get:
+      tags: [system]
+      operationId: getTelemetry
+      summary: Whether local telemetry is recording, and what the last recording holds.
+      description: |
+        A local recording for analysis: every radio frame and Reticulum packet, what the hub
+        knows about them, and a snapshot of the device every few seconds. It stops by itself
+        after 30 minutes or 48 MiB, is held in memory, and is gone after a restart.
+      x-role: admin
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Telemetry' } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /system/telemetry/start:
+    post:
+      tags: [system]
+      operationId: startTelemetry
+      summary: Start a recording, replacing the last one.
+      x-role: admin
+      responses:
+        '200':
+          description: Recording.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Telemetry' } } }
+        '409': { description: Already recording. }
+        '503': { description: 'The recording cannot be written (`telemetry_unavailable`).' }
+  /system/telemetry/stop:
+    post:
+      tags: [system]
+      operationId: stopTelemetry
+      summary: Stop the recording; its file stays for the download.
+      x-role: admin
+      responses:
+        '200':
+          description: Stopped (or not recording).
+          content: { application/json: { schema: { $ref: '#/components/schemas/Telemetry' } } }
+  /system/telemetry/download:
+    get:
+      tags: [system]
+      operationId: downloadTelemetry
+      summary: The recording as a binary file, also while it runs.
+      description: |
+        `"KTL1" | version u8 | 3 zero bytes`, then records `type u8 | length u32 | time u64 |
+        body`, little endian, the time in Unix microseconds. Types: 1 frame (`direction u8`
+        0 received / 1 sent, `flags u8` 1 not decoded, `rssi i8` 127 none, `airtime u32` in
+        microseconds, the frame as on the air); 2 packet (`direction u8`, the serialized
+        Reticulum packet); 3 event (JSON with a `kind`); 4 snapshot (JSON).
+      x-role: admin
+      responses:
+        '200':
+          description: The file (`Content-Disposition` attachment, `.ktl`).
+          content: { application/octet-stream: { schema: { type: string, format: binary } } }
+        '404': { description: Nothing recorded since the device started. }
   /system/logs:
     get:
       tags: [system]
@@ -4087,6 +4142,19 @@ components:
             (`Provisioning: …`, `Handshake: …`, `Push-to-talk key`, `Push-to-talk key
             state`), or `Push-to-talk` for the push-to-talk group. Free text for
             people; not an enum.
+    Telemetry:
+      type: object
+      required: [state, started_ts_ms, stopped_ts_ms, elapsed_secs, bytes, records, reason, max_secs, max_bytes]
+      properties:
+        state: { type: string, enum: [idle, recording, stopped], description: '`stopped`: there is a file to download.' }
+        started_ts_ms: { type: [integer, 'null'] }
+        stopped_ts_ms: { type: [integer, 'null'] }
+        elapsed_secs: { type: integer, description: How long it has recorded, or did. }
+        bytes: { type: integer }
+        records: { type: integer }
+        reason: { type: [string, 'null'], description: 'Why it stopped: `stopped`, `time limit`, `size limit`, or a write error.' }
+        max_secs: { type: integer }
+        max_bytes: { type: integer }
     TddState:
       type: object
       required: [enabled, period_ms, guard_ms, modules]

@@ -265,6 +265,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map(|bytes| kaonic_hub::identity::NodeIdentity::from_bytes(&bytes))
     };
     let keystore = Arc::new(Mutex::new(keystore));
+    kaonic_hub::telemetry::init(&args.run_dir);
     kaonic_hub::eventlog::init(args.log_dir.clone().unwrap_or_else(|| if dev { args.state_dir.join("logs") } else { "/var/log/kaonic-hub".into() }));
 
     let device = Device::new(&args.root);

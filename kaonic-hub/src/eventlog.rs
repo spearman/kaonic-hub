@@ -28,6 +28,7 @@ pub fn record(kind: &str, text: impl std::fmt::Display) {
     let text: String = text.to_string().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let line = format!("{} {kind:<10} {text}", crate::clock::utc(crate::clock::now()));
     log::info!("event: {kind} {text}");
+    crate::telemetry::event(|| serde_json::json!({ "kind": "log", "topic": kind, "text": text }));
     let Some(dir) = LOG.get() else { return };
     let dir = dir.lock().expect("event log lock");
     if let Err(error) = append(&dir, &line, MAX_BYTES) {

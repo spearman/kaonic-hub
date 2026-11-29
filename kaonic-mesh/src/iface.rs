@@ -30,7 +30,7 @@ use reticulum::serde::Serialize;
 use crate::log_limit::LogLimit;
 use crate::radio::{FRAME_SIZE, RadioSocket};
 use crate::settings::RadioSettings;
-use crate::traffic::{Direction, FrameKind, FrameRecord, PacketInfo, Traffic};
+use crate::traffic::{Direction, FrameKind, FrameRecord, PacketInfo, Tapped, Traffic};
 
 /// The largest Reticulum packet: two header bytes, a transport and a destination hash, a
 /// context byte, and the data.
@@ -269,6 +269,7 @@ impl RadioInterface {
                     }
                 };
                 let info = PacketInfo::of(&message.packet, length);
+                traffic.tap(Tapped::Packet { direction: Direction::Tx, ts_ms: now_ms() as i64, bytes: &serialized[..length] });
                 let count = encoded.len();
                 let mut sent = 0;
                 // Voice answers nobody and must not fall behind the talker it relays.
@@ -288,6 +289,7 @@ impl RadioInterface {
                     match socket.send(frame.as_slice()).await {
                         Ok(()) => {
                             sent += 1;
+                            traffic.tap(Tapped::Frame { direction: Direction::Tx, ts_ms: now_ms() as i64, rssi: None, airtime_us, corrupt: false, bytes: frame.as_slice() });
                             counters.lock().expect("counters lock").tx_airtime_us += airtime_us;
                             // Like a received packet: the last frame says what the packet was.
                             let last = index + 1 == count;
@@ -357,7 +359,9 @@ fn decode(
             counters.rx_airtime_us += airtime_us;
             counters.last_rssi = rssi.or(counters.last_rssi);
         }
-        if network.receive(now, &frame).is_err() {
+        let corrupt = network.receive(now, &frame).is_err();
+        traffic.tap(Tapped::Frame { direction: Direction::Rx, ts_ms: now as i64, rssi, airtime_us, corrupt, bytes: &bytes });
+        if corrupt {
             counters.lock().expect("counters lock").rx_decode_errors += 1;
             traffic.record(FrameRecord { kind: FrameKind::Corrupt, ..record });
             continue;
@@ -366,6 +370,7 @@ fn decode(
             match network.process(now, &mut assembled) {
                 Ok(segment) => {
                     let bytes = segment.as_slice();
+                    traffic.tap(Tapped::Packet { direction: Direction::Rx, ts_ms: now as i64, bytes });
                     // Larger than a Reticulum packet can be: dropped here, before it reaches a
                     // decoder that may not check (an older reticulum panicked on it).
                     let too_large = bytes.len() > MAX_PACKET;

@@ -13,6 +13,7 @@ mod peers;
 mod core_icons;
 mod logs;
 mod report;
+mod telemetry;
 pub(crate) mod plugins;
 pub mod software;
 mod ptt;
@@ -79,6 +80,10 @@ pub fn router(app: App) -> Router {
         .route("/system/report", get(report::get))
         .route("/system/logs", get(logs::tail))
         .route("/system/logs/download", get(logs::download))
+        .route("/system/telemetry", get(telemetry::status))
+        .route("/system/telemetry/start", post(telemetry::start))
+        .route("/system/telemetry/stop", post(telemetry::stop))
+        .route("/system/telemetry/download", get(telemetry::download))
         .route("/ui/pages", get(ui::pages).put(ui::set_pages))
         // A/B boot slots and kernel install
         .route("/system/boot", get(boot::get))

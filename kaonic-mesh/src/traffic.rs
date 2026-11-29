@@ -136,6 +136,20 @@ impl PacketInfo {
     }
 }
 
+/// What a tap sees: every frame and packet with its bytes, and what links are for.
+pub enum Tapped<'a> {
+    /// One frame as it was on the air.
+    Frame { direction: Direction, ts_ms: i64, rssi: Option<i8>, airtime_us: u64, corrupt: bool, bytes: &'a [u8] },
+    /// One whole Reticulum packet, serialized.
+    Packet { direction: Direction, ts_ms: i64, bytes: &'a [u8] },
+    /// A link was given a purpose, with the peer at its other end when known.
+    Link { link: &'a LinkId, purpose: LinkPurpose, peer: Option<&'a str> },
+    /// A message of `plain` bytes on a link was named.
+    Step { link: &'a LinkId, direction: Direction, plain: usize, step: &'static str },
+}
+
+pub type Tap = Box<dyn Fn(Tapped<'_>) + Send + Sync>;
+
 /// A link's purpose and the peer at its other end, when known.
 pub type LinkTag = (LinkPurpose, Option<String>);
 
@@ -147,17 +161,46 @@ pub struct Traffic {
     links: Mutex<(HashMap<LinkId, LinkTag>, VecDeque<LinkId>)>,
     /// Messages handed to a link and not yet seen going out: sealed length, step, when.
     sent: Mutex<HashMap<LinkId, VecDeque<(usize, &'static str, std::time::Instant)>>>,
+    /// Gets a copy of everything while set; `tapped` saves taking the lock when there is none.
+    tap: std::sync::RwLock<Option<Tap>>,
+    tapped: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Traffic {
     fn default() -> Self {
-        Self { recent: Mutex::new((VecDeque::with_capacity(RECENT), 0)), feed: broadcast::channel(1024).0, links: Mutex::default(), sent: Mutex::default() }
+        Self { recent: Mutex::new((VecDeque::with_capacity(RECENT), 0)), feed: broadcast::channel(1024).0, links: Mutex::default(), sent: Mutex::default(), tap: std::sync::RwLock::new(None), tapped: std::sync::atomic::AtomicBool::new(false) }
     }
 }
 
 impl Traffic {
+    /// Sends a copy of everything to `tap` from now on; None stops it.
+    pub fn set_tap(&self, tap: Option<Tap>) {
+        let mut slot = self.tap.write().expect("tap lock");
+        self.tapped.store(tap.is_some(), std::sync::atomic::Ordering::Relaxed);
+        *slot = tap;
+    }
+
+    /// Removes the tap unless `keep` says otherwise, decided under the tap's lock.
+    pub fn clear_tap_unless(&self, keep: impl FnOnce() -> bool) {
+        let mut slot = self.tap.write().expect("tap lock");
+        if !keep() {
+            self.tapped.store(false, std::sync::atomic::Ordering::Relaxed);
+            *slot = None;
+        }
+    }
+
+    pub fn tap(&self, event: Tapped<'_>) {
+        if !self.tapped.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(tap) = &*self.tap.read().expect("tap lock") {
+            tap(event);
+        }
+    }
+
     /// Labels the link's frames from now on. A known peer is kept when `peer` is None.
     pub fn tag_link(&self, id: &LinkId, purpose: LinkPurpose, peer: Option<&str>) {
+        self.tap(Tapped::Link { link: id, purpose, peer });
         let (tags, order) = &mut *self.links.lock().expect("link tags lock");
         if let Some((current, known)) = tags.get_mut(id) {
             *current = purpose;
@@ -189,6 +232,7 @@ impl Traffic {
 
     /// The hub hands `plain` bytes, the step `step`, to the link: its frame will carry the step.
     pub fn note_sent(&self, link: &LinkId, plain: usize, step: &'static str) {
+        self.tap(Tapped::Step { link, direction: Direction::Tx, plain, step });
         let mut sent = self.sent.lock().expect("sent notes lock");
         if sent.len() >= NOTED_LINKS && !sent.contains_key(link) {
             sent.retain(|_, notes| notes.back().is_some_and(|(_, _, at)| at.elapsed() < NOTE_TTL));
@@ -205,6 +249,7 @@ impl Traffic {
 
     /// The hub decrypted `plain` bytes, the step `step`, from the link: names the frame it came in.
     pub fn note_received(&self, link: &LinkId, plain: usize, step: &'static str) {
+        self.tap(Tapped::Step { link, direction: Direction::Rx, plain, step });
         let sealed = link_sealed_len(plain);
         let oldest = now_ms() - NOTE_TTL.as_millis() as i64;
         let (recent, _) = &mut *self.recent.lock().expect("traffic lock");
@@ -303,6 +348,23 @@ mod tests {
         assert_eq!(recent.first().unwrap().seq, 6);
         assert_eq!(recent.last().unwrap().ts_ms, RECENT as i64 + 4);
         assert_eq!(feed.try_recv().unwrap().ts_ms, 0);
+    }
+
+    #[test]
+    fn a_tap_gets_everything_while_set_and_nothing_after() {
+        let traffic = Traffic::default();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let packet = || Tapped::Packet { direction: Direction::Rx, ts_ms: 0, bytes: &[1, 2, 3] };
+        traffic.tap(packet());
+        let count = seen.clone();
+        traffic.set_tap(Some(Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        traffic.tap(packet());
+        traffic.note_sent(&AddressHash::new_from_slice(&[4; 16]), 10, "step");
+        traffic.set_tap(None);
+        traffic.tap(packet());
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
