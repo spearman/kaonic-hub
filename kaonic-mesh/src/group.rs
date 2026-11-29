@@ -169,6 +169,11 @@ impl GroupChannel {
         }
     }
 
+    /// The GROUP destination's address, as its packets carry it.
+    pub fn address(&self) -> AddressHash {
+        self.address
+    }
+
     pub fn epoch(&self) -> u8 {
         self.epoch.load(Ordering::Relaxed)
     }

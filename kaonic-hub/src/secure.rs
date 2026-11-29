@@ -43,6 +43,29 @@ pub async fn start_links(app: &App) -> Option<Arc<Links>> {
     });
     let links = Links::start(mesh, auth(app).await, store).await;
     let _ = app.links.set(links.clone());
+    // A link coming up or going changes how the peer shows (its link, whether it is in range).
+    let peers_app = app.clone();
+    let mut changes = links.changes();
+    let watched = links.clone();
+    tokio::spawn(async move {
+        let mut up = std::collections::HashSet::new();
+        loop {
+            match changes.recv().await {
+                Ok(peer) => {
+                    // Kept in the event log: on a bad channel, when links drop says a lot.
+                    let now_up = watched.established().contains(&peer);
+                    if now_up && up.insert(peer.clone()) {
+                        crate::eventlog::record("link", format_args!("secure link to {peer} up"));
+                    } else if !now_up && up.remove(&peer) {
+                        crate::eventlog::record("link", format_args!("secure link to {peer} lost"));
+                    }
+                    crate::api::publish_peer(&peers_app, &peer).await
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => peers_app.bus.publish("system", "resync", ()),
+                Err(_) => return,
+            }
+        }
+    });
     Some(links)
 }
 

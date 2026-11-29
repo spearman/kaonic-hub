@@ -367,7 +367,8 @@ impl Mesh {
     }
 
     /// How long ago `peer` was last heard announcing.
-    fn unheard_for(&self, peer: &Peer) -> Duration {
+    /// How long since the peer last announced.
+    pub fn unheard_for(&self, peer: &Peer) -> Duration {
         match self.heard.lock().expect("heard lock").get(&peer.id) {
             Some(at) => at.elapsed(),
             None => Duration::from_secs(u64::try_from(now() - peer.last_seen).unwrap_or(0)),

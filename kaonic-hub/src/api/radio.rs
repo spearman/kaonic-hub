@@ -10,7 +10,7 @@ use axum::response::Response;
 use kaonic_mesh::announce::Announced;
 use kaonic_mesh::iface::Counters;
 use kaonic_mesh::reticulum::packet::DestinationType;
-use kaonic_mesh::traffic::{Direction, FrameKind, FrameRecord};
+use kaonic_mesh::traffic::{Direction, FrameKind, FrameRecord, LinkPurpose};
 use kaonic_mesh::Mesh;
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,12 @@ pub struct FrameView {
     packet_len: Option<usize>,
     peer_id: Option<String>,
     peer_codename: Option<String>,
+    /// The link the packet opens or travels on, hex.
+    link_id: Option<String>,
+    /// What that link was for when the frame went or came: provisioning, handshake or secure.
+    link_purpose: Option<&'static str>,
+    /// The step the frame carried, such as `Link proof` or `Handshake: AUTH`, when known.
+    step: Option<&'static str>,
 }
 
 /// Turns frames into what the API shows, naming the peers they belong to.
@@ -190,10 +196,12 @@ struct FrameNamer<'a> {
     frequency_hz: u64,
     bandwidth_hz: u64,
     codenames: HashMap<String, String>,
+    /// The push-to-talk GROUP destination, whose frames are named as such.
+    ptt_group: Option<kaonic_mesh::reticulum::hash::AddressHash>,
 }
 
 impl<'a> FrameNamer<'a> {
-    fn new(mesh: &'a Mesh) -> Self {
+    fn new(app: &App, mesh: &'a Mesh) -> Self {
         let mut codenames: HashMap<String, String> = mesh
             .peers()
             .into_iter()
@@ -210,12 +218,19 @@ impl<'a> FrameNamer<'a> {
             frequency_hz: settings.map_or(0, |settings| settings.centre_hz()),
             bandwidth_hz: settings.map_or(0, |settings| settings.bandwidth_hz()),
             codenames,
+            ptt_group: app.ptt_group.get().map(|group| group.address()),
         }
     }
 
     fn view(&self, frame: &FrameRecord) -> FrameView {
         let packet = frame.packet.as_ref();
-        let peer_id = packet.and_then(|packet| self.mesh.owner_of(&packet.destination));
+        let link = packet.and_then(|packet| packet.link);
+        // A link's frames belong to its other end, whichever side sent them (a link request we
+        // received is addressed to us); other frames to whoever owns their destination.
+        let peer_id = link
+            .and_then(|link| self.mesh.traffic().link_tag(&link))
+            .and_then(|(_, peer)| peer)
+            .or_else(|| packet.and_then(|packet| self.mesh.owner_of(&packet.destination)));
         FrameView {
             seq: frame.seq,
             ts_ms: frame.ts_ms,
@@ -248,6 +263,13 @@ impl<'a> FrameNamer<'a> {
             packet_len: packet.map(|packet| packet.len),
             peer_codename: peer_id.as_ref().and_then(|id| self.codenames.get(id).cloned()),
             peer_id,
+            link_id: link.map(|link| kaonic_mesh::node::hex(&link)),
+            link_purpose: frame.purpose.map(|purpose| match purpose {
+                LinkPurpose::Provisioning => "provisioning",
+                LinkPurpose::Handshake => "handshake",
+                LinkPurpose::Secure => "secure",
+            }),
+            step: frame.step.or_else(|| packet.filter(|packet| Some(packet.destination) == self.ptt_group).map(|_| "Push-to-talk")),
         }
     }
 }
@@ -260,6 +282,13 @@ pub struct MeshPacketView {
     from_id: Option<String>,
     to_id: Option<String>,
     bytes: usize,
+}
+
+/// How long after its frame a received message is named (decrypted and handled).
+const DECRYPT_GRACE_MS: i64 = 100;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 /// At most this many packets per `mesh.packets` event; the newest are kept.
@@ -311,7 +340,7 @@ pub async fn frames(State(app): State<App>, _: Viewer, Query(query): Query<Frame
     if !(1..=500).contains(&limit) {
         return Err(ApiError::field("limit", "Use 1 to 500."));
     }
-    let namer = FrameNamer::new(mesh);
+    let namer = FrameNamer::new(&app, mesh);
     if query.band.as_deref().is_some_and(|band| band != namer.band) {
         return Ok(no_store(axum::Json(Vec::<FrameView>::new())));
     }
@@ -357,9 +386,17 @@ pub fn spawn_producers(app: App) {
                     if batch.is_empty() {
                         continue;
                     }
-                    let frames = std::mem::take(&mut batch);
+                    // A received message is named once the hub decrypts it, just after its frame:
+                    // young frames wait for the next tick, and every frame is read as it is now.
+                    let settled = now_ms() - DECRYPT_GRACE_MS;
+                    let (frames, young): (Vec<FrameRecord>, Vec<FrameRecord>) = std::mem::take(&mut batch).into_iter().partition(|frame| frame.ts_ms <= settled);
+                    batch = young;
+                    if frames.is_empty() {
+                        continue;
+                    }
+                    let frames: Vec<FrameRecord> = frames.iter().map(|frame| mesh.traffic().current(frame)).collect();
                     if app.bus.receivers() > 1 {
-                        let namer = FrameNamer::new(&mesh);
+                        let namer = FrameNamer::new(&app, &mesh);
                         let views: Vec<FrameView> = frames.iter().map(|frame| namer.view(frame)).collect();
                         app.bus.publish("frames", "radio.frames", views);
                         let me = mesh.identity_hash();
@@ -410,7 +447,9 @@ mod tests {
             rssi: None,
             airtime_us: 0,
             kind,
-            packet: Some(PacketInfo { kind, hops, destination, destination_type: DestinationType::Single, len: 120 }),
+            packet: Some(PacketInfo { kind, hops, destination, destination_type: DestinationType::Single, len: 120, link: None, data_len: 100, step: None }),
+            purpose: None,
+            step: None,
         };
         let view = |frame: FrameRecord| packet_view(&frame, "me", owner).unwrap();
         // This device is the null end. Our announce goes to everyone.

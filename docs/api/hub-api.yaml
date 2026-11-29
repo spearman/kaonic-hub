@@ -3990,7 +3990,7 @@ components:
       description: >-
         One frame seen on the air, with what it carried when that is known.
         Metadata only; payload bytes are never exposed.
-      required: [seq, ts_ms, band, direction, rssi, len, frequency_hz, bandwidth_hz, duration_ms, kind, hops, destination, destination_type, packet_len, peer_id, peer_codename]
+      required: [seq, ts_ms, band, direction, rssi, len, frequency_hz, bandwidth_hz, duration_ms, kind, hops, destination, destination_type, packet_len, peer_id, peer_codename, link_id, link_purpose, step]
       properties:
         seq: { type: integer, description: 'Numbers frames in the order the hub recorded them, from 1 at each start. Tells a frame from the live feed already loaded with `GET /radio/frames`.' }
         ts_ms: { $ref: '#/components/schemas/TimestampMs' }
@@ -4015,6 +4015,24 @@ components:
         packet_len: { type: [integer, 'null'], description: Bytes of the whole packet. }
         peer_id: { oneOf: [{ $ref: '#/components/schemas/Hash' }, { type: 'null' }], description: 'The node the destination belongs to, when known: for an announce, its sender.' }
         peer_codename: { type: [string, 'null'] }
+        link_id: { oneOf: [{ $ref: '#/components/schemas/Hash' }, { type: 'null' }], description: 'The link the packet opens (a link request) or travels on.' }
+        link_purpose:
+          type: [string, 'null']
+          enum: [provisioning, handshake, secure, null]
+          description: >-
+            What the link was for when the frame went or came, as this device
+            knows it: `provisioning` (the admin taking a node), `handshake` (a
+            secure link before both sides accepted each other), `secure` (after).
+            Null for frames on no link or on a link this device knows nothing of.
+        step:
+          type: [string, 'null']
+          description: >-
+            What the frame did, when known: link setup and upkeep from the packet
+            header (`Link request`, `Link proof`, `Link RTT`, `Keepalive`, `Link
+            close`, `Delivery proof`), the message the hub sent or decrypted
+            (`Provisioning: …`, `Handshake: …`, `Push-to-talk key`, `Push-to-talk key
+            state`), or `Push-to-talk` for the push-to-talk group. Free text for
+            people; not an enum.
     TddState:
       type: object
       required: [enabled, period_ms, guard_ms, modules]
@@ -4204,8 +4222,8 @@ components:
       properties:
         state:
           type: string
-          enum: [none, pending, active, refused]
-          description: '`active` means both sides proved their certificates (AUTH); `refused` means the last attempt failed it.'
+          enum: [none, pending, active, refused, no_answer]
+          description: '`active` means both sides proved their certificates (AUTH); `refused` means the last attempt failed it; `no_answer` means the node did not answer (the radio lost the link setup).'
         rtt_ms: { type: [integer, 'null'] }
         detail: { type: [string, 'null'], description: Why the last link was refused or dropped. }
     Peer:

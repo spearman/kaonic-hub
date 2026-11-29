@@ -300,6 +300,8 @@ impl RadioInterface {
                                 airtime_us,
                                 kind: if last { info.kind } else { FrameKind::Segment },
                                 packet: last.then_some(info),
+                                purpose: None,
+                                step: None,
                             });
                         }
                         Err(error) => {
@@ -346,7 +348,7 @@ fn decode(
     while let Ok(Heard { bytes, rssi, now }) = heard.recv() {
         let length = bytes.len();
         let airtime_us = airtime(length);
-        let mut record = FrameRecord { seq: 0, ts_ms: now as i64, direction: Direction::Rx, len: length, rssi, airtime_us, kind: FrameKind::Segment, packet: None };
+        let mut record = FrameRecord { seq: 0, ts_ms: now as i64, direction: Direction::Rx, len: length, rssi, airtime_us, kind: FrameKind::Segment, packet: None, purpose: None, step: None };
         let mut frame = Frame::<FRAME_SIZE>::new();
         frame.copy_from_slice(&bytes);
         {

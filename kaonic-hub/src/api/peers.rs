@@ -62,6 +62,8 @@ pub struct Context {
     /// Each direct peer's signal on its latest frame over its link.
     link_rssi: std::collections::HashMap<String, i8>,
     last_radio: std::collections::HashMap<String, serde_json::Value>,
+    /// Peers whose secure link was lost and is not back, with how long ago.
+    lost: std::collections::HashMap<String, std::time::Duration>,
 }
 
 /// Each peer's signal on the newest frame it sent first-hand over its link; announces alone are
@@ -97,8 +99,9 @@ pub async fn context(app: &App) -> Context {
         .unwrap_or_default();
     let (allowlist, blocked) = provision::lists(app).await;
     let link_rssi = link_rssi(app, &links);
+    let lost = app.links.get().map(|links| links.lost_links()).unwrap_or_default();
     let last_radio = super::radio_change::last_known(app).await;
-    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels, link_rssi, last_radio }
+    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels, link_rssi, last_radio, lost }
 }
 
 #[derive(Serialize)]
@@ -110,6 +113,13 @@ struct LinkView {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether the peer shows as in range. Announces come every few minutes, but a secure link
+/// dies about 20 s after its peer goes quiet: a peer whose link died and that has not
+/// announced since is out of range at once. Peers without a link go by announces alone.
+fn in_range(mesh: &Mesh, peer: &Peer, context: &Context) -> bool {
+    mesh.is_online(peer) && context.lost.get(&peer.id).is_none_or(|lost| mesh.unheard_for(peer) < *lost)
 }
 
 /// A peer as the API shows it, against this node's trust.
@@ -137,7 +147,7 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
         codename,
         tag: String::new(),
         version,
-        online: mesh.is_online(peer),
+        online: in_range(mesh, peer, context),
         first_seen_ts: peer.first_seen,
         last_seen_ts: peer.last_seen,
         // Reticulum counts a neighbour's announce as 0 hops travelled; one hop away, as people count.
@@ -171,6 +181,7 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
                 state: match link.state {
                     "up" => "active",
                     "failed" => "refused",
+                    "unreachable" => "no_answer",
                     _ => "pending",
                 },
                 rtt_ms: link.rtt_ms.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX)),

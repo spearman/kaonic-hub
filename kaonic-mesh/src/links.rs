@@ -25,6 +25,7 @@ use tokio::sync::broadcast;
 
 use crate::announce::Announced;
 use crate::node::{Mesh, hex};
+use crate::traffic::LinkPurpose;
 
 /// How often the manager looks for peers to link and runs handshake timers.
 const TICK: Duration = Duration::from_secs(1);
@@ -36,6 +37,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Relinking waits a random time up to this, so nodes relinking to one peer do not send at
 /// once.
 const RELINK_SPREAD: Duration = Duration::from_millis(1500);
+/// A peer that did not answer is tried again at once twice (after `RELINK_SPREAD`), then after
+/// this, doubling with each try up to `UNREACHABLE_MAX`; hearing it announce starts over.
+const UNREACHABLE_FIRST: Duration = Duration::from_secs(1);
+const UNREACHABLE_MAX: Duration = Duration::from_secs(16);
 /// A peer that started this recently may not know us yet, so we open the link even when it
 /// is the opener, after waiting a few seconds for it to: a link opened from both sides costs
 /// a second setup.
@@ -99,7 +104,7 @@ pub struct LinkView {
     pub initiator: bool,
     /// What AUTH proved the peer to be: `admin` or `node`.
     pub role: Option<&'static str>,
-    /// `opening`, `authenticating`, `up`, `failed`.
+    /// `opening`, `authenticating`, `up`, `unreachable` (no answer), `failed` (refused).
     pub state: &'static str,
     pub rtt_ms: Option<u64>,
     pub since: Instant,
@@ -230,6 +235,14 @@ impl Links {
         }
     }
 
+    /// Peers whose authenticated link was lost and is not back, with how long ago. A peer with
+    /// a link being set up again is not lost: it answered a link request, so it is there.
+    pub fn lost_links(&self) -> HashMap<String, Duration> {
+        let state = self.state.lock().expect("links lock");
+        let answering: HashSet<&str> = state.links.values().filter(|entry| entry.handshake.is_some()).filter_map(|entry| entry.peer.as_deref()).collect();
+        state.last_up.iter().filter(|(peer, _)| !state.up.contains_key(*peer) && !answering.contains(peer.as_str())).map(|(peer, at)| (peer.clone(), at.elapsed())).collect()
+    }
+
     /// Mux packets from authenticated peers.
     pub fn subscribe(&self) -> broadcast::Receiver<Received> {
         self.received.subscribe()
@@ -241,6 +254,29 @@ impl Links {
     }
 
     /// Peers with an authenticated link.
+    /// Keeps away from `peer` for `duration` while the admin provisions it: there is one outgoing
+    /// link per peer, which provisioning needs alone. A link of ours to it not yet up closes now.
+    pub async fn hold(&self, peer: &str, duration: Duration) {
+        let opening: Vec<LinkId> = {
+            let mut state = self.state.lock().expect("links lock");
+            state.not_before.insert(peer.to_owned(), Instant::now() + duration);
+            state.links.iter().filter(|(_, entry)| entry.peer.as_deref() == Some(peer) && matches!(entry.side, Side::Out(_)) && !authenticated(entry)).map(|(id, _)| *id).collect()
+        };
+        for id in opening {
+            self.close(id, "held for provisioning").await;
+        }
+    }
+
+    /// Links to `peer` again at once (after provisioning it).
+    pub fn release(&self, peer: &str) {
+        self.state.lock().expect("links lock").not_before.remove(peer);
+    }
+
+    /// The authenticated link to `peer`, if one is up.
+    pub fn link_of(&self, peer: &str) -> Option<LinkId> {
+        self.state.lock().expect("links lock").up.get(peer).map(|(id, _)| *id)
+    }
+
     pub fn established(&self) -> Vec<String> {
         self.state.lock().expect("links lock").up.keys().cloned().collect()
     }
@@ -259,6 +295,10 @@ impl Links {
 
     /// Sends on exactly this link, also while stale: it has only missed keepalives.
     async fn send_on(&self, id: LinkId, side: Side, payload: &[u8]) -> bool {
+        // Handshake messages only: the rest is most of the traffic and needs no name.
+        if let Some(step) = handshake_step(payload) {
+            self.mesh.traffic().note_sent(&id, payload.len(), step);
+        }
         let transport = self.mesh.transport().lock().await;
         let link = match side {
             Side::Out(_) => transport.find_out_link(&id).await,
@@ -283,7 +323,7 @@ impl Links {
 
     /// Every peer's link, for the API.
     pub async fn view(&self) -> Vec<LinkView> {
-        let (entries, failures): (Vec<Snapshot>, Vec<(String, String)>) = {
+        let (entries, failures): (Vec<Snapshot>, Vec<(String, String, bool)>) = {
             let state = self.state.lock().expect("links lock");
             let entries = state
                 .links
@@ -297,7 +337,7 @@ impl Links {
                     (*id, entry.side, entry.peer.clone(), entry.handshake.is_some(), up, entry.opened, role)
                 })
                 .collect();
-            let failures = state.failures.iter().filter(|(_, failure)| failure.count > 0).map(|(peer, failure)| (peer.clone(), failure.detail.clone())).collect();
+            let failures = state.failures.iter().filter(|(_, failure)| failure.count > 0).map(|(peer, failure)| (peer.clone(), failure.detail.clone(), failure.unreachable)).collect();
             (entries, failures)
         };
         let transport = self.mesh.transport().lock().await;
@@ -316,9 +356,11 @@ impl Links {
             let state = if up { "up" } else if started { "authenticating" } else { "opening" };
             views.push(LinkView { peer, link_id: hex(&id), initiator: matches!(side, Side::Out(_)), role, state, rtt_ms: rtt_ms.filter(|_| up), since: opened, detail: None });
         }
-        for (peer, detail) in failures {
+        for (peer, detail, unreachable) in failures {
             if !views.iter().any(|view| view.peer == peer) {
-                views.push(LinkView { peer, link_id: String::new(), initiator: false, role: None, state: "failed", rtt_ms: None, since: Instant::now(), detail: Some(detail) });
+                // Not answering (the radio) is not the same as refusing (credentials).
+                let state = if unreachable { "unreachable" } else { "failed" };
+                views.push(LinkView { peer, link_id: String::new(), initiator: false, role: None, state, rtt_ms: None, since: Instant::now(), detail: Some(detail) });
             }
         }
         views
@@ -438,7 +480,11 @@ impl Links {
     /// The next attempt to open a link to `peer` waits a random part of [`RELINK_SPREAD`].
     fn spread(&self, peer: &str) {
         let wait = Duration::from_millis(rand::random::<u64>() % (RELINK_SPREAD.as_millis() as u64 + 1));
-        self.state.lock().expect("links lock").not_before.insert(peer.to_owned(), Instant::now() + wait);
+        // A longer wait already set (a hold for provisioning) stays.
+        let at = Instant::now() + wait;
+        let mut state = self.state.lock().expect("links lock");
+        let entry = state.not_before.entry(peer.to_owned()).or_insert(at);
+        *entry = (*entry).max(at);
     }
 
     async fn open(&self, peer: String) {
@@ -449,6 +495,7 @@ impl Links {
             (*link.id(), link.status() == LinkStatus::Active)
         };
         log::debug!("links {}: opening {} to {peer}", &self.mesh.identity_hash()[..8], hex(&id));
+        self.mesh.traffic().tag_link(&id, LinkPurpose::Handshake, Some(&peer));
         {
             let mut state = self.state.lock().expect("links lock");
             state.links.entry(id).or_insert(Entry { side: Side::Out(desc.address_hash), peer: Some(peer), handshake: None, opened: Instant::now() });
@@ -491,6 +538,7 @@ impl Links {
                         let has_auth = state.auth.is_some();
                         if has_auth {
                             state.links.entry(id).or_insert(Entry { side: Side::In, peer: None, handshake: None, opened: Instant::now() });
+                            self.mesh.traffic().tag_link(&id, LinkPurpose::Handshake, None);
                         }
                         (has_auth, excess_in_handshakes(&state.links))
                     };
@@ -576,6 +624,9 @@ impl Links {
     }
 
     async fn on_data(&self, id: LinkId, data: &[u8]) {
+        if let Some(step) = handshake_step(data) {
+            self.mesh.traffic().note_received(&id, data.len(), step);
+        }
         if kaonic_handshake::is_handshake(data) {
             let outcome = {
                 let mut state = self.state.lock().expect("links lock");
@@ -663,6 +714,7 @@ impl Links {
                         (false, _) => self.close(id, "a link to this peer is already up").await,
                         (true, old) => {
                             log::info!("links {}: {peer} authenticated ({})", &self.mesh.identity_hash()[..8], hex(&id));
+                            self.mesh.traffic().tag_link(&id, LinkPurpose::Secure, Some(&peer));
                             if let Some(old) = old {
                                 self.close(old, "replaced by a newer link").await;
                             }
@@ -725,8 +777,8 @@ impl Links {
         record_failure(&mut state.failures, peer, why, Instant::now(), false);
     }
 
-    /// The peer did not answer: shown as failed and retried soon (an offline one after
-    /// about [`OFFLINE_RETRY`]).
+    /// The peer did not answer: shown as failed and retried after a growing wait (an offline
+    /// one after about [`OFFLINE_RETRY`]).
     fn unreachable(&self, id: LinkId, why: &str) {
         let peer = self.state.lock().expect("links lock").links.get(&id).and_then(|entry| entry.peer.clone());
         let Some(peer) = peer else { return };
@@ -761,6 +813,16 @@ impl Links {
     }
 }
 
+/// A handshake message as the traffic analyser names it; None for anything else.
+fn handshake_step(data: &[u8]) -> Option<&'static str> {
+    match data.first() {
+        Some(&kaonic_handshake::AUTH) => Some("Handshake: AUTH"),
+        Some(&kaonic_handshake::ALLOWLIST) => Some("Handshake: allowlist part"),
+        Some(&kaonic_handshake::LIST_STATE) => Some("Handshake: list state"),
+        _ => None,
+    }
+}
+
 /// Counts a failure of `peer` and backs it off (an unreachable one only by up to
 /// [`RELINK_SPREAD`]), forgetting the oldest failure past [`MAX_FAILURES`].
 fn record_failure(failures: &mut HashMap<String, Failure>, peer: String, why: &str, now: Instant, unreachable: bool) {
@@ -773,7 +835,8 @@ fn record_failure(failures: &mut HashMap<String, Failure>, peer: String, why: &s
     let failure = failures.entry(peer).or_insert(Failure { count: 0, retry_at: None, detail: String::new(), at: now, unreachable });
     failure.count += 1;
     let wait = if unreachable {
-        Duration::from_millis(rand::random::<u64>() % (RELINK_SPREAD.as_millis() as u64 + 1))
+        let grown = if failure.count <= 2 { Duration::ZERO } else { crate::backoff::Backoff::nth(UNREACHABLE_FIRST, UNREACHABLE_MAX, failure.count - 2) };
+        grown + Duration::from_millis(rand::random::<u64>() % (RELINK_SPREAD.as_millis() as u64 + 1))
     } else {
         BACKOFF_FIRST.saturating_mul(1 << failure.count.min(6)).min(BACKOFF_MAX)
     };
