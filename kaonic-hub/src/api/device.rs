@@ -41,6 +41,15 @@ struct DeviceView {
     radio_modules: u8,
     /// This device is the Kaonic Admin of its network.
     is_admin: bool,
+    /// The push-to-talk group key this device holds: epoch and public fingerprint. Equal on
+    /// every node of a network once in sync; None before provisioning.
+    ptt_key: Option<PttKeyView>,
+}
+
+#[derive(Serialize)]
+struct PttKeyView {
+    epoch: u8,
+    fingerprint: String,
 }
 
 /// This device as `GET /device` shows it, for the admin's view of a remote node.
@@ -75,6 +84,7 @@ async fn device_view(app: &App) -> ApiResult<DeviceView> {
         uptime_secs: app.device.uptime_secs(),
         radio_modules: 2,
         is_admin: crate::provision::is_admin_device(app).await,
+        ptt_key: crate::group_key::stored(app).await.map(|key| PttKeyView { epoch: key.epoch, fingerprint: crate::group_key::fingerprint(&key) }),
     })
 }
 

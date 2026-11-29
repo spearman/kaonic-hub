@@ -3348,6 +3348,18 @@ components:
         uptime_secs: { type: integer }
         radio_modules: { type: integer, minimum: 0, maximum: 2 }
         is_admin: { type: boolean, description: This device is the Kaonic Admin of its network (holds the admin root). }
+        ptt_key:
+          description: >-
+            The push-to-talk group key this device holds: its epoch and a public
+            fingerprint (first 4 bytes of its SHA-256, hex). Equal on every node of a
+            network once in sync. Null before provisioning.
+          oneOf:
+            - type: object
+              required: [epoch, fingerprint]
+              properties:
+                epoch: { type: integer, minimum: 0, maximum: 255 }
+                fingerprint: { type: string, pattern: '^[0-9a-f]{8}$' }
+            - type: 'null'
     BootImage:
       type: object
       required: [kind, format, size, name, version, load_address, entry_address, built_ts]
