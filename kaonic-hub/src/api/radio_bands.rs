@@ -8,7 +8,7 @@
 //! The sub-GHz filter is set through commd. The hub saves the choice per band (`auto` or a
 //! filter index) and gives it to commd at start and after each band change.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
@@ -96,19 +96,19 @@ fn store_key(band: &Band) -> String {
 /// The board's TX power limits for `module`: commd's, kept once read (they are the board's);
 /// the hub's table for the machine while commd cannot be asked (an older commd, the emulator).
 pub async fn tx_limits(app: &App, module: usize) -> TxPowerLimits {
-    static KNOWN: Mutex<[Option<TxPowerLimits>; 2]> = Mutex::new([None, None]);
-    if let Some(limits) = KNOWN.lock().ok().and_then(|known| known.get(module).copied().flatten()) {
-        return limits;
-    }
-    if let Some(commd) = app.commd.as_ref()
-        && let Ok(limits) = commd.radio_limits(module).await
-    {
-        if let Ok(mut known) = KNOWN.lock()
-            && let Some(slot) = known.get_mut(module)
-        {
-            *slot = Some(limits);
+    // Asked once per radio daemon and module: they do not change while it runs.
+    static KNOWN: Mutex<Vec<(usize, usize, TxPowerLimits)>> = Mutex::new(Vec::new());
+    if let Some(commd) = app.commd.as_ref() {
+        let daemon = Arc::as_ptr(commd) as usize;
+        if let Some(limits) = KNOWN.lock().ok().and_then(|known| known.iter().find(|(d, m, _)| *d == daemon && *m == module).map(|(_, _, limits)| *limits)) {
+            return limits;
         }
-        return limits;
+        if let Ok(limits) = commd.radio_limits(module).await {
+            if let Ok(mut known) = KNOWN.lock() {
+                known.push((daemon, module, limits));
+            }
+            return limits;
+        }
     }
     TxPowerLimits::for_machine(app.device.machine().as_deref())
 }
