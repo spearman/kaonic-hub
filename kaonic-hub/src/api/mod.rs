@@ -141,6 +141,8 @@ pub fn router(app: App) -> Router {
         .route("/ptt", get(ptt::get))
         .route("/ptt/settings", patch(ptt::patch_settings))
         .route("/ptt/test-tone", post(ptt::test_tone))
+        .route("/ptt/test/capture", post(ptt::mic_test))
+        .route("/ptt/test/capture/play", post(ptt::mic_replay))
         .route("/ptt/devices", get(ptt::devices))
         .route("/ptt/key", post(ptt::key))
         .route("/ptt/unkey", post(ptt::unkey))

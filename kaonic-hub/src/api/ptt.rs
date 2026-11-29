@@ -53,6 +53,38 @@ pub async fn test_tone(State(app): State<App>, _: Admin) -> ApiResult<Response> 
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MicTestBody {
+    seconds: Option<u8>,
+}
+
+fn mic_test_error(error: crate::ptt::MicTestError) -> ApiError {
+    use crate::ptt::MicTestError;
+    match error {
+        MicTestError::NoMicrophone => ApiError::unavailable("no_audio_device", "This device has no microphone the hub can use."),
+        MicTestError::NoSpeaker => ApiError::unavailable("no_audio_device", "This device has no speaker the hub can use."),
+        MicTestError::Busy => ApiError::new(StatusCode::CONFLICT, "ptt_busy", "Someone is talking. Try again when the channel is quiet."),
+        MicTestError::NoRecording => ApiError::conflict("Record a microphone test first."),
+    }
+}
+
+/// `POST /ptt/test/capture`: records from the microphone (never transmitted) and answers its levels.
+pub async fn mic_test(State(app): State<App>, _: Admin, Json(body): Json<MicTestBody>) -> ApiResult<Response> {
+    let seconds = body.seconds.unwrap_or(5);
+    if !(1..=10).contains(&seconds) {
+        return Err(ApiError::field("seconds", "Use 1 to 10."));
+    }
+    let levels = ptt(&app)?.mic_test(seconds).await.map_err(mic_test_error)?;
+    Ok(no_store(axum::Json(levels)))
+}
+
+/// `POST /ptt/test/capture/play`: plays the last microphone test on this device's speaker.
+pub async fn mic_replay(State(app): State<App>, _: Admin) -> ApiResult<Response> {
+    ptt(&app)?.mic_replay().await.map_err(mic_test_error)?;
+    Ok(no_store(StatusCode::NO_CONTENT))
+}
+
 /// What a failed key answers: 503 when talk is not possible here, 409 `ptt_busy` with the
 /// talker when the floor is taken.
 fn key_error(error: KeyError) -> Response {

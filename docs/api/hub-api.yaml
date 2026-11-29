@@ -2915,6 +2915,48 @@ paths:
       x-role: admin
       responses:
         '204': { description: Removed. }
+  /ptt/test/capture:
+    post:
+      tags: [ptt]
+      operationId: micTest
+      summary: Record from this device's microphone and measure it. Nothing is transmitted.
+      description: Answers when the recording is done (after `seconds`). The recording is kept for `/ptt/test/capture/play`.
+      x-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                seconds: { type: integer, minimum: 1, maximum: 10, default: 5 }
+      responses:
+        '200':
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seconds, peak_dbfs, rms_dbfs, clipped_pct]
+                properties:
+                  seconds: { type: number }
+                  peak_dbfs: { type: number, description: 'Loudest sample, dBFS (-96 for silence).' }
+                  rms_dbfs: { type: number, description: Average level, dBFS. }
+                  clipped_pct: { type: number, description: Share of samples at full scale. }
+        '409': { description: 'Someone is talking (`ptt_busy`).' }
+        '422': { $ref: '#/components/responses/Validation' }
+        '503': { description: No microphone (`no_audio_device`). }
+  /ptt/test/capture/play:
+    post:
+      tags: [ptt]
+      operationId: micReplay
+      summary: Play the last microphone test on this device's speaker.
+      x-role: admin
+      responses:
+        '204': { description: Playing. }
+        '409': { description: No recording yet. }
+        '503': { description: No speaker (`no_audio_device`). }
   /ptt/test/tx:
     post:
       tags: [ptt]
@@ -4872,7 +4914,7 @@ components:
     PttSettings:
       type: object
       description: >-
-        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -30 dBFS with 6 dB hysteresis, 200 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 5 with DTX, no FEC, 0 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
+        Defaults (the kaonic-audio-ptt plugin's): volume and mic_gain null, devices `default`, talk_input device, play_on_device true, rx_while_tx false, auto_arm true, squelch on at -30 dBFS with 6 dB hysteresis, 200 ms hangover and 120 ms pre-roll, jitter 120/320 ms, Opus 20 kbps complexity 4 with DTX, in-band FEC for 20 % loss, VBR, packets of 4 frames growing to 8 with LDPC alignment, relay on, ttl 4, spectrum on with 14 bands.
       required: [volume, mic_gain, capture_device, playback_device, talk_input, play_on_device, rx_while_tx, auto_arm, squelch_enabled, squelch_open_dbfs, squelch_hysteresis_db, squelch_hangover_ms, squelch_preroll_ms, jitter_target_ms, jitter_max_ms, opus_bitrate_bps, opus_complexity, opus_dtx, opus_fec, opus_packet_loss_pct, opus_cbr, packet_frames, packet_frames_max, packet_align_ldpc, relay, ttl, spectrum_enabled, spectrum_bands]
       properties:
         volume: { type: [integer, 'null'], minimum: 0, maximum: 100, description: 'Speaker volume, % of the sound card''s playback control; re-applied at start. null leaves the card as the system set it.' }
