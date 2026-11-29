@@ -893,3 +893,29 @@ async fn the_clock_is_read_by_viewers_and_set_only_within_range() {
     let (status, body) = hub.write("PUT", "/api/v1/system/time", json!({ "now_ms": 1_800_000_000_000_i64 })).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
+
+#[tokio::test]
+async fn the_event_log_shows_its_newest_lines_and_downloads_with_the_report() {
+    let mut hub = self::hub("event-log");
+    let dir = std::env::temp_dir().join(format!("kh-api-{}-event-log-logs", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    kaonic_hub::eventlog::init(dir.clone());
+    for n in 0..120 {
+        kaonic_hub::eventlog::record("test", format_args!("line {n}"));
+    }
+    hub.set_up().await;
+    let (status, body) = hub.get("/api/v1/system/logs").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 100, "the newest 100 by default");
+    assert!(lines.last().unwrap().as_str().unwrap().ends_with("line 119"));
+    assert!(lines.first().unwrap().as_str().unwrap().ends_with("line 20"));
+    let (status, _) = hub.get("/api/v1/system/logs?lines=0").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _, headers) = hub.send("GET", "/api/v1/system/logs/download", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"kaonic-logs-"));
+    // A member not yet provisioned holds no group key.
+    let (_, device) = hub.get("/api/v1/device").await;
+    assert!(device["ptt_key"].is_null(), "{device}");
+}

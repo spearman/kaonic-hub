@@ -773,6 +773,42 @@ paths:
             text/plain: { schema: { type: string } }
         '401': { $ref: '#/components/responses/Unauthenticated' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /system/logs:
+    get:
+      tags: [system]
+      operationId: getEventLog
+      summary: The newest lines of the device's event log.
+      description: |
+        Group key sync and rotations, provisioning outcomes and secure links coming
+        and going, one line each, kept in `/var/log/kaonic-hub/events.log`.
+      x-role: admin
+      parameters:
+        - { name: lines, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        '200':
+          description: Oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lines]
+                properties:
+                  lines: { type: array, items: { type: string } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /system/logs/download:
+    get:
+      tags: [system]
+      operationId: downloadLogs
+      summary: The system report, the whole event log and the hub's latest journal lines, as one text file.
+      x-role: admin
+      responses:
+        '200':
+          description: A text file (`Content-Disposition` attachment).
+          content: { text/plain: { schema: { type: string } } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /system/services:
     get:
       tags: [system]

@@ -11,6 +11,7 @@ mod network;
 mod os;
 mod peers;
 mod core_icons;
+mod logs;
 mod report;
 pub(crate) mod plugins;
 pub mod software;
@@ -76,6 +77,8 @@ pub fn router(app: App) -> Router {
         .route("/system/services", get(device::services))
         .route("/system/services/{unit}/restart", post(device::restart_service))
         .route("/system/report", get(report::get))
+        .route("/system/logs", get(logs::tail))
+        .route("/system/logs/download", get(logs::download))
         .route("/ui/pages", get(ui::pages).put(ui::set_pages))
         // A/B boot slots and kernel install
         .route("/system/boot", get(boot::get))

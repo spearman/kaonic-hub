@@ -50,6 +50,8 @@ struct Args {
     /// kaonic-commd's control port; by default on this device, none in `--dev`.
     commd: Option<SocketAddr>,
     no_commd: bool,
+    /// The event log's directory; `<state-dir>/logs` in `--dev`.
+    log_dir: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
@@ -70,6 +72,7 @@ fn args() -> Result<Args, String> {
         plugins: Default::default(),
         commd: None,
         no_commd: false,
+        log_dir: None,
     };
     // On by default: a provisioned node shares the mesh with its clients.
     let mut vpn_on = true;
@@ -101,6 +104,7 @@ fn args() -> Result<Args, String> {
             "--no-wifi" => args.no_wifi = true,
             "--commd" => args.commd = Some(value()?.parse().map_err(|_| "--commd: not an address")?),
             "--no-commd" => args.no_commd = true,
+            "--log-dir" => args.log_dir = Some(value()?.into()),
             "--installer-socket" => args.plugins.installer = value()?.into(),
             "--plugin-api-dir" => args.plugins.api_dir = value()?.into(),
             // Log the A/B boot commands instead of running them (always so off Linux).
@@ -261,6 +265,7 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map(|bytes| kaonic_hub::identity::NodeIdentity::from_bytes(&bytes))
     };
     let keystore = Arc::new(Mutex::new(keystore));
+    kaonic_hub::eventlog::init(args.log_dir.clone().unwrap_or_else(|| if dev { args.state_dir.join("logs") } else { "/var/log/kaonic-hub".into() }));
 
     let device = Device::new(&args.root);
     let bus = Bus::new();
