@@ -30,6 +30,12 @@ async fn audit(app: &App, action: &'static str, detail: String) {
 /// `GET /peers/{id}/remote/device`: what the node says about itself.
 pub async fn device(State(app): State<App>, _: Viewer, Path(id): Path<String>) -> ApiResult<Response> {
     let info = admin::request(&app, &id, json!({ "op": "info" })).await?;
+    // Kept for when the node is out of reach.
+    let mesh = info["bands"].as_array().and_then(|bands| bands.iter().find(|band| band["used_by"].as_array().is_some_and(|used| used.iter().any(|u| u == "mesh"))));
+    if let Some(band) = mesh {
+        let known = crate::api::radio_change::Known { peer: id.clone(), config: band["config"].clone(), source: "reported", change_id: None };
+        crate::api::radio_change::remember(&app, vec![known]).await;
+    }
     Ok(no_store(axum::Json(remote_device(&id, info))))
 }
 
@@ -42,6 +48,8 @@ fn remote_device(id: &str, info: Value) -> Value {
         "serial": device["serial"],
         "version": device["versions"]["hub"],
         "os_version": device["versions"]["os"],
+        "image_version": device["versions"]["image"],
+        "model": device["model"],
         "uptime_secs": device["uptime_secs"],
         "battery": info["metrics"]["battery"],
         "bands": info["bands"],
@@ -86,6 +94,7 @@ pub async fn factory_reset(State(app): State<App>, peer: Option<Extension<Peer>>
 
 /// `PUT /peers/{id}/remote/radio/bands/{band}`
 pub async fn radio_band(State(app): State<App>, _: Admin, Path((id, band)): Path<(String, String)>, Json(config): Json<Value>) -> ApiResult<Response> {
+    crate::api::radio_bands::check_remote(&app, &band, &config).await?;
     let view = admin::request(&app, &id, json!({ "op": "radio", "band": band, "config": config })).await?;
     audit(&app, "remote.radio", format!("{id}: {band}")).await;
     Ok(no_store(axum::Json(view)))
@@ -295,7 +304,10 @@ pub async fn start_jobs(State(app): State<App>, _: Admin, Json(input): Json<Jobs
             ("node_update", node_ids, json!({}))
         }
         JobsInput::NodeRestart { node_ids } => ("node_restart", node_ids, json!({ "op": "restart" })),
-        JobsInput::NodeRadio { node_ids, band, config } => ("node_radio", node_ids, json!({ "op": "radio", "band": band, "config": config })),
+        JobsInput::NodeRadio { node_ids, band, config } => {
+            crate::api::radio_bands::check_remote(&app, &band, &config).await?;
+            ("node_radio", node_ids, json!({ "op": "radio", "band": band, "config": config }))
+        }
         JobsInput::NodePtt { node_ids, settings } => ("node_ptt", node_ids, json!({ "op": "ptt", "settings": settings })),
     };
     if node_ids.is_empty() || node_ids.len() > 256 {

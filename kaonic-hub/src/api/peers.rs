@@ -26,6 +26,9 @@ pub struct PeerView {
     hops: Option<u8>,
     via_id: Option<String>,
     rssi: Option<i8>,
+    /// On the admin device: the mesh band settings this node last ran, as far as the admin knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_radio: Option<serde_json::Value>,
     bearer: &'static str,
     list: &'static str,
     trust: TrustView,
@@ -56,6 +59,30 @@ pub struct Context {
     /// Each peer's link, and its tunnel address on the VPN.
     links: std::collections::HashMap<String, kaonic_mesh::links::LinkView>,
     tunnels: std::collections::HashMap<String, String>,
+    /// Each direct peer's signal on its latest frame over its link.
+    link_rssi: std::collections::HashMap<String, i8>,
+    last_radio: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Each peer's signal on the newest frame it sent first-hand over its link; announces alone are
+/// too rare to keep it current.
+fn link_rssi(app: &App, links: &std::collections::HashMap<String, kaonic_mesh::links::LinkView>) -> std::collections::HashMap<String, i8> {
+    let by_link: std::collections::HashMap<&str, &str> = links.values().filter(|link| !link.link_id.is_empty()).map(|link| (link.link_id.as_str(), link.peer.as_str())).collect();
+    let mut found = std::collections::HashMap::new();
+    let Some(mesh) = app.mesh.as_ref() else { return found };
+    for frame in mesh.traffic().recent().iter().rev() {
+        if found.len() == by_link.len() {
+            break;
+        }
+        let (Some(rssi), Some(packet)) = (frame.rssi, frame.packet) else { continue };
+        if frame.direction != kaonic_mesh::traffic::Direction::Rx || packet.hops != 0 {
+            continue;
+        }
+        if let Some(peer) = by_link.get(kaonic_mesh::node::hex(&packet.destination).as_str()) {
+            found.entry((*peer).to_owned()).or_insert(rssi);
+        }
+    }
+    found
 }
 
 pub async fn context(app: &App) -> Context {
@@ -69,7 +96,9 @@ pub async fn context(app: &App) -> Context {
         .map(|vpn| vpn.status().peers.into_iter().filter_map(|peer| Some((peer.peer, peer.tunnel?.to_string()))).collect())
         .unwrap_or_default();
     let (allowlist, blocked) = provision::lists(app).await;
-    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels }
+    let link_rssi = link_rssi(app, &links);
+    let last_radio = super::radio_change::last_known(app).await;
+    Context { admin: super::account::our_admin(app).await.ok().flatten(), allowlist, blocked, links, tunnels, link_rssi, last_radio }
 }
 
 #[derive(Serialize)]
@@ -114,7 +143,8 @@ pub fn view(app: &App, mesh: &Mesh, peer: &Peer, context: &Context) -> PeerView 
         // Reticulum counts a neighbour's announce as 0 hops travelled; one hop away, as people count.
         hops: Some(peer.hops.saturating_add(1)),
         via_id: peer.via.clone().filter(|_| peer.hops > 0),
-        rssi: peer.rssi,
+        rssi: context.link_rssi.get(&peer.id).copied().or(peer.rssi),
+        last_radio: context.last_radio.get(&peer.id).cloned(),
         bearer: "radio",
         // From the admin's signed list, the same on every node. The admin is trusted without
         // being listed.
@@ -196,6 +226,7 @@ fn unheard(id: &str, context: &Context) -> PeerView {
         hops: None,
         via_id: None,
         rssi: None,
+        last_radio: context.last_radio.get(id).cloned(),
         bearer: "radio",
         list: "whitelist",
         trust: TrustView { network: "ours", is_admin: context.admin.as_deref() == Some(id), provisioning: None },

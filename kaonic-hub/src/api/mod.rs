@@ -17,6 +17,7 @@ pub mod software;
 mod ptt;
 pub mod radio;
 pub mod radio_bands;
+pub(crate) mod radio_change;
 mod radio_test;
 mod remote;
 mod ui;
@@ -127,6 +128,7 @@ pub fn router(app: App) -> Router {
         .route("/radio/bands", get(radio_bands::list))
         .route("/radio/bands/{band}", get(radio_bands::get).put(radio_bands::put))
         .route("/radio/bands/{band}/filter", put(radio_bands::put_filter))
+        .route("/radio/bands/{band}/switch", axum::routing::delete(radio_bands::cancel_switch))
         .route("/radio/bands/{band}/test", get(radio_test::get).post(radio_test::start))
         .route("/radio/bands/{band}/test/stop", post(radio_test::stop))
         .route("/radio/mesh", put(radio_bands::put_mesh_radio))

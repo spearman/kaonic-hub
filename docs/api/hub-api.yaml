@@ -1082,37 +1082,58 @@ paths:
         Validates against the driver's ranges, writes the changed settings to the radio driver,
         then saves them (applied again at every start). Nothing is saved if the driver refuses.
         `off` takes the band's interface down; the mesh band cannot be switched off.
-        With `scope=network` (the Kaonic Admin device, the mesh band only), the configuration is
-        sent to every node with an authenticated link and every node, this one included, switches
-        10 s later (2 s with `now=true`, just long enough for the change to reach every node);
-        a node that hears no other node within 60 s of switching goes back. Each node counts the
-        delay on its own timer, so the switch does not depend on the nodes' clocks.
+        Fields left out keep their current value, so `{"tx_power": 14}` changes only the power.
+        With `scope=network` (Kaonic Admin device, mesh band only) the change goes to every linked
+        node in acknowledged steps: PREPARE (each node checks it), GO (a delay counted on each
+        node's own timer) and CONFIRM on the new settings. A node keeps the change only once
+        confirmed. A frequency, channel, spacing, modulation or FCS change is called off before
+        anyone moves if a node refuses or does not answer. Hubs up to 0.3.2 get the older one-shot
+        message. Progress is in the band's `pending_switch` and `last_switch`.
       x-role: admin
       parameters:
         - { name: scope, in: query, required: false, schema: { type: string, enum: [node, network], default: node } }
-        - { name: now, in: query, required: false, schema: { type: boolean, default: false }, description: 'scope=network: switch at once (in 2 s) rather than in 10 s.' }
+        - { name: now, in: query, required: false, schema: { type: boolean, default: false }, description: 'scope=network: the shortest safe lead rather than the usual one.' }
       requestBody:
         required: true
-        content: { application/json: { schema: { $ref: '#/components/schemas/RadioConfig' } } }
+        content: { application/json: { schema: { $ref: '#/components/schemas/RadioConfigInput' } } }
       responses:
         '200':
           description: Applied and saved.
           content: { application/json: { schema: { $ref: '#/components/schemas/RadioBand' } } }
         '202':
-          description: 'scope=network: sent; every node switches at switch_at_ts_ms.'
+          description: 'scope=network: started; follow it in the band''s pending_switch.'
           content:
             application/json:
               schema:
                 type: object
-                required: [switch_at_ts_ms, nodes]
+                required: [change_id, nodes, stage, switch_in_ms, switch_at_ts_ms]
                 properties:
-                  switch_at_ts_ms: { $ref: '#/components/schemas/TimestampMs' }
-                  nodes: { type: integer, description: Nodes the change was sent to. }
+                  change_id: { type: string, example: 9f3a01c2 }
+                  nodes: { type: integer, description: Nodes with an authenticated link that the change goes to. }
+                  stage: { type: string, enum: [preparing] }
+                  switch_in_ms: { type: integer, description: 'The latest the switch comes, from now; earlier when every node answers PREPARE at once.' }
+                  switch_at_ts_ms: { $ref: '#/components/schemas/TimestampMs', description: 'The same on this device''s clock.' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: 'A change is in progress; nothing changes (`nothing_to_change`); no node has a link yet (`no_links`); or, for a node, the change would cut it off the mesh (`cuts_off_node`).', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/Validation' }
         '502': { $ref: '#/components/responses/Upstream' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /radio/bands/{band}/switch:
+    delete:
+      tags: [radio]
+      operationId: cancelRadioSwitch
+      summary: Call off the change of the mesh band on every node.
+      description: Before the switch nobody moves; after it this device and every node go back.
+      x-role: admin
+      parameters:
+        - $ref: '#/components/parameters/Band'
+      responses:
+        '200':
+          description: Called off.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RadioBand' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /radio/bands/{band}/filter:
     put:
       tags: [radio]
@@ -1585,12 +1606,12 @@ paths:
       tags: [remote]
       operationId: putRemoteRadioBand
       summary: Change one band on a node, synchronously. Prefer `POST /remote/jobs` for several nodes.
-      description: Changing a node's radio can cut this device off from it; the UI must confirm.
+      description: A change of the mesh band's frequency, channel, spacing, modulation or FCS is refused (409 `cuts_off_node`); change the mesh band on every node at once instead.
       x-role: admin
       x-admin-device: true
       requestBody:
         required: true
-        content: { application/json: { schema: { $ref: '#/components/schemas/RadioConfig' } } }
+        content: { application/json: { schema: { $ref: '#/components/schemas/RadioConfigInput' } } }
       responses:
         '200':
           description: Applied on the node.
@@ -3718,9 +3739,26 @@ components:
             - type: object
               required: [at_ts_ms, switched, config]
               properties:
-                at_ts_ms: { $ref: '#/components/schemas/TimestampMs' }
-                switched: { type: boolean, description: Switched and waiting (up to 60 s) to hear a node; it goes back if none is heard. }
+                change_id: { type: string, description: 'A change on every node; absent for a change on this node only.' }
+                stage: { type: string, enum: [preparing, scheduled, confirming, cancelling], description: 'cancelling: CANCEL goes to every node until each acknowledges; after the switch this device then goes back.' }
+                at_ts_ms: { $ref: '#/components/schemas/TimestampMs', description: 'When it switches, on this device''s clock (in UTC).' }
+                switch_in_ms: { type: [integer, 'null'], description: 'From now until the switch; null once switched. Use this for a countdown: it does not depend on any clock.' }
+                switched: { type: boolean, description: 'Switched and waiting for the admin''s confirmation (a change on every node) or to hear a node (this node only); it goes back otherwise.' }
                 config: { $ref: '#/components/schemas/RadioConfig' }
+                nodes: { $ref: '#/components/schemas/RadioSwitchNodes' }
+        last_switch:
+          oneOf:
+            - type: 'null'
+            - type: object
+              description: The admin's last change on every node, for ten minutes after it ended.
+              required: [change_id, outcome, summary, ended_ts_ms, config, nodes]
+              properties:
+                change_id: { type: string }
+                outcome: { type: string, enum: [kept, reverted, cancelled] }
+                summary: { type: string }
+                ended_ts_ms: { $ref: '#/components/schemas/TimestampMs' }
+                config: { $ref: '#/components/schemas/RadioConfig' }
+                nodes: { $ref: '#/components/schemas/RadioSwitchNodes' }
         min_mhz: { type: [number, 'null'], example: 863, description: 'The range this board''s front end is built for on this band, from kaonic-commd (for display: a frequency outside is still applied). Null when commd cannot be asked.' }
         max_mhz: { type: [number, 'null'], example: 928 }
         filter: { $ref: '#/components/schemas/FilterChoice' }
@@ -3770,11 +3808,28 @@ components:
       oneOf:
         - { type: string, enum: [auto] }
         - { type: integer, minimum: 0, maximum: 255, description: A filter's index in the band's filters. }
+    RadioSwitchNodes:
+      type: object
+      description: The admin's view of each node's answers. Each list holds `{id, codename}`.
+      required: [targets, accepted, refused, missing, confirmed, older_hubs]
+      properties:
+        targets: { type: integer }
+        accepted: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' } }
+        refused: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: Their board cannot take the change. }
+        missing: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: Never answered PREPARE; they stay on the old settings. }
+        confirmed: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' } }
+        older_hubs: { type: array, items: { $ref: '#/components/schemas/RadioSwitchNode' }, description: 'Hubs up to 0.3.2: sent the older message, cannot confirm.' }
+    RadioSwitchNode:
+      type: object
+      required: [id, codename]
+      properties:
+        id: { type: string }
+        codename: { type: [string, 'null'] }
     RadioConfig:
       type: object
       additionalProperties: false
       required: [frequency_hz, channel_spacing_hz, channel, modulation, tx_power]
-      properties:
+      properties: &radio_config_properties
         frequency_hz: { type: integer, minimum: 1, example: 869535000 }
         channel_spacing_hz: { type: integer, minimum: 1, example: 200000 }
         channel: { type: integer, minimum: 0, maximum: 65535 }
@@ -3802,6 +3857,11 @@ components:
             agc_target: { type: integer, minimum: 0, maximum: 7 }
             lna_bypass: { type: boolean }
         filter: { $ref: '#/components/schemas/FilterChoice', description: 'Input only, as PUT /radio/bands/{band}/filter. Left out: unchanged. Refused with scope=network.' }
+    RadioConfigInput:
+      type: object
+      additionalProperties: false
+      description: As RadioConfig, every field optional; left out keeps the value the band runs now.
+      properties: *radio_config_properties
     Modulation:
       oneOf:
         - $ref: '#/components/schemas/ModulationOff'
@@ -4125,7 +4185,16 @@ components:
         last_seen_ts: { $ref: '#/components/schemas/Timestamp' }
         hops: { type: [integer, 'null'] }
         via_id: { oneOf: [{ $ref: '#/components/schemas/Hash' }, { type: 'null' }], description: 'The neighbour it is reached through, when more than one hop away and known.' }
-        rssi: { type: [integer, 'null'] }
+        rssi: { type: [integer, 'null'], description: 'dBm of the newest first-hand frame over its secure link, else of its last first-hand announce.' }
+        last_radio:
+          type: object
+          description: 'On the admin device: the mesh band settings this node last ran, as far as the admin knows. Absent when nothing is known.'
+          required: [config, source, change_id, ts_ms]
+          properties:
+            config: { $ref: '#/components/schemas/RadioConfig' }
+            source: { type: string, enum: [confirmed, stayed, assumed, reported], description: 'confirmed: it confirmed a change on every node; stayed: it missed one (or went back) and runs the settings before it; assumed: an older hub was sent the change and cannot confirm; reported: the node said so.' }
+            change_id: { type: [string, 'null'] }
+            ts_ms: { $ref: '#/components/schemas/TimestampMs' }
         bearer: { oneOf: [{ $ref: '#/components/schemas/BearerId' }, { type: 'null' }] }
         list: { $ref: '#/components/schemas/NodeList' }
         trust: { $ref: '#/components/schemas/PeerTrust' }
@@ -4186,6 +4255,8 @@ components:
         serial: { type: string }
         version: { type: string, description: The node's hub version. }
         os_version: { type: string }
+        image_version: { type: [string, 'null'], description: The Kaonic system image version; null when the image does not record it. }
+        model: { type: [string, 'null'], description: 'Board name, e.g. "Kaonic 1S r30".' }
         uptime_secs: { type: integer }
         battery: { oneOf: [{ $ref: '#/components/schemas/Battery' }, { type: 'null' }] }
         bands: { type: array, items: { $ref: '#/components/schemas/RadioBand' } }

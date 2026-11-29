@@ -22,6 +22,7 @@ pub mod log_limit;
 pub mod node;
 pub mod radio;
 pub mod radio_config;
+pub mod radio_switch;
 pub mod settings;
 pub mod traffic;
 

@@ -3,9 +3,7 @@
 //! back after a reboot (`kaonic_mesh::radio_config`).
 //!
 //! Changing the mesh band on one node cuts it off from the others, so the admin device can
-//! change it on every node at once (`?scope=network`): the new configuration goes to every
-//! authenticated node over its link (mux control stream 4, `KRC1`), all switch at the same
-//! moment, and a node that hears nobody within a minute of switching goes back.
+//! change it on every node at once (`?scope=network`).
 //!
 //! The sub-GHz filter is set through commd. The hub saves the choice per band (`auto` or a
 //! filter index) and gives it to commd at start and after each band change.
@@ -17,8 +15,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use kaonic_mesh::radio_config::{self, BandConfig, Cca, Frontend, Modulation, Switch, SwitchStep, TxPowerLimits, G24_RANGES, SUB_GHZ_RANGES};
+use kaonic_mesh::radio_switch;
 use kaonic_mesh::settings::RadioSettings;
-use kaonic_mux::{Kind, Message};
+use kaonic_mux::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -29,15 +28,10 @@ use crate::error::{ApiError, ApiResult};
 
 /// The mux stream that carries network-wide radio changes.
 pub const STREAM_RADIO: u8 = 4;
-/// How long a network-wide change waits so every node has it before anyone switches.
-const SWITCH_IN: u16 = 10;
-/// "Now": long enough for the change to reach nodes beyond the first hop before the nodes
-/// that relay it move to the new settings.
-const SWITCH_NOW: u16 = 2;
 
-struct Band {
-    id: &'static str,
-    interface: &'static str,
+pub(super) struct Band {
+    pub(super) id: &'static str,
+    pub(super) interface: &'static str,
     module: u8,
     sub_ghz: bool,
 }
@@ -49,7 +43,7 @@ const BANDS: [Band; 4] = [
     Band { id: "b_24", interface: "rf24_b", module: 1, sub_ghz: false },
 ];
 
-fn band(id: &str) -> ApiResult<&'static Band> {
+pub(super) fn band(id: &str) -> ApiResult<&'static Band> {
     BANDS.iter().find(|band| band.id == id).ok_or_else(|| ApiError::not_found("There is no such band."))
 }
 
@@ -70,12 +64,12 @@ pub(crate) async fn test_target(app: &App, id: &str) -> ApiResult<(&'static str,
     Ok((band.id, band.interface))
 }
 
-fn ranges(band: &Band) -> &'static [(u64, u64)] {
+pub(super) fn ranges(band: &Band) -> &'static [(u64, u64)] {
     if band.sub_ghz { &SUB_GHZ_RANGES } else { &G24_RANGES }
 }
 
 /// The band the mesh runs on (on the emulator, the band its radio stands for).
-fn mesh_band(app: &App) -> Option<&'static Band> {
+pub(super) fn mesh_band(app: &App) -> Option<&'static Band> {
     let mesh = app.mesh.as_ref()?;
     let id = super::radio::band_of(mesh.radio());
     BANDS.iter().find(|band| band.id == id)
@@ -119,7 +113,7 @@ pub async fn tx_limits(app: &App, module: usize) -> TxPowerLimits {
     TxPowerLimits::for_machine(app.device.machine().as_deref())
 }
 
-async fn band_limits(app: &App, band: &Band) -> TxPowerLimits {
+pub(super) async fn band_limits(app: &App, band: &Band) -> TxPowerLimits {
     tx_limits(app, usize::from(band.module)).await
 }
 
@@ -159,7 +153,7 @@ pub async fn sub_ghz_default(app: &App, module: usize, tries: u32) -> RadioSetti
 
 /// What the band runs now: the driver's view, or (emulator) what was stored. The TX power is
 /// capped to the hub's limit, so a change kept or gone back to is one the hub will apply.
-async fn current(app: &App, band: &Band) -> BandConfig {
+pub(super) async fn current(app: &App, band: &Band) -> BandConfig {
     if !emulated(app)
         && let Ok(config) = radio_config::read(&sysfs(band), is_up(band))
     {
@@ -183,6 +177,12 @@ fn ip_link(interface: &str, up: bool) -> std::io::Result<()> {
 
 /// Validates, applies, saves and tells the mesh and commd.
 async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Option<FilterChoice>) -> ApiResult<()> {
+    apply_with(app, band, config, filter, true).await
+}
+
+/// As [`apply`]; `persist: false` leaves the saved record alone, so a restart comes back on the
+/// settings that last worked.
+pub(super) async fn apply_with(app: &App, band: &'static Band, config: BandConfig, filter: Option<FilterChoice>, persist: bool) -> ApiResult<()> {
     let problems = config.validate(ranges(band), &band_limits(app, band).await);
     if !problems.is_empty() {
         return Err(ApiError::invalid(problems));
@@ -229,13 +229,21 @@ async fn apply(app: &App, band: &'static Band, config: BandConfig, filter: Optio
             log::info!("radio {}: set {}", band.interface, written.join(", "));
         }
     }
-    let key = store_key(band);
-    let text = config.encode();
-    app.store.call(move |c| kaonic_store::settings::set(c, &key, &text)).await?;
+    if persist {
+        save(app, band, &config).await?;
+    }
     if let Some(filter) = filter {
         store_filter(app, band, filter).await?;
     }
     push_filter(app, band).await;
+    Ok(())
+}
+
+/// Saves the band's record, which a restart applies.
+pub(super) async fn save(app: &App, band: &Band, config: &BandConfig) -> ApiResult<()> {
+    let key = store_key(band);
+    let text = config.encode();
+    app.store.call(move |c| kaonic_store::settings::set(c, &key, &text)).await?;
     Ok(())
 }
 
@@ -469,7 +477,7 @@ fn modulation_view(modulation: Modulation) -> Value {
     }
 }
 
-fn config_view(config: &BandConfig) -> Value {
+pub(super) fn config_view(config: &BandConfig) -> Value {
     json!({
         "frequency_hz": config.frequency_hz,
         "channel_spacing_hz": config.channel_spacing_hz,
@@ -500,7 +508,12 @@ struct Pending {
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
-fn rx_packets(app: &App) -> u64 {
+/// Drops the watch on a change made on this node alone; the admin's change takes over.
+pub(super) fn clear_pending() {
+    *PENDING.lock().expect("radio pending lock") = None;
+}
+
+pub(super) fn rx_packets(app: &App) -> u64 {
     app.mesh.as_ref().map_or(0, |mesh| mesh.counters().rx_packets)
 }
 
@@ -524,8 +537,10 @@ async fn band_view(app: &App, band: &'static Band) -> Value {
     let ranges = ranges(band);
     let state = std::fs::read_to_string(sysfs(band).join("state")).map(|state| state.trim().to_owned()).ok();
     let pending = PENDING.lock().expect("radio pending lock").as_ref().filter(|pending| std::ptr::eq(pending.band, band)).map(|pending| {
-        json!({ "at_ts_ms": pending.at_ts_ms, "switched": pending.switched_unix.is_some(), "config": config_view(&pending.switch.next) })
+        let switch_in_ms = pending.switched_unix.is_none().then(|| pending.switch.at.saturating_duration_since(Instant::now()).as_millis() as u64);
+        json!({ "at_ts_ms": pending.at_ts_ms, "switch_in_ms": switch_in_ms, "switched": pending.switched_unix.is_some(), "config": config_view(&pending.switch.next) })
     });
+    let pending = pending.or_else(|| super::radio_change::view(band));
     let mut view = json!({
         "id": band.id,
         "module": band.module,
@@ -541,6 +556,7 @@ async fn band_view(app: &App, band: &'static Band) -> Value {
         "capabilities": ["fcs", "cca", "frontend", "fsk", "qpsk", "off"],
         "tx_power_max": limits_view(&band_limits(app, band).await),
         "pending_switch": pending,
+        "last_switch": super::radio_change::last(band),
         "test": super::radio_test::view_of(band.id),
     });
     if let (Value::Object(view), Value::Object(filter)) = (&mut view, filter_view(app, band).await) {
@@ -600,12 +616,13 @@ pub struct FrontendInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Every field may be left out: it keeps the value the band runs now.
 pub struct ConfigInput {
-    frequency_hz: u64,
-    channel_spacing_hz: u32,
-    channel: u16,
-    modulation: ModulationInput,
-    tx_power: u8,
+    frequency_hz: Option<u64>,
+    channel_spacing_hz: Option<u32>,
+    channel: Option<u16>,
+    modulation: Option<ModulationInput>,
+    tx_power: Option<u8>,
     fcs: Option<bool>,
     cca: Option<CcaInput>,
     frontend: Option<FrontendInput>,
@@ -623,17 +640,18 @@ fn index_of<T: PartialEq + Copy>(table: &[T], value: Option<T>, current: u8, fie
 /// The input over what the band runs now (fields left out keep their value).
 fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
     let modulation = match input.modulation {
-        ModulationInput::Off => Modulation::Off,
-        ModulationInput::Ofdm { mcs, option } => {
+        None => now.modulation,
+        Some(ModulationInput::Off) => Modulation::Off,
+        Some(ModulationInput::Ofdm { mcs, option }) => {
             if !(1..=4).contains(&option) {
                 return Err(ApiError::field("modulation.option", "Use option 1 to 4."));
             }
             Modulation::Ofdm { mcs, opt: option - 1 }
         }
-        ModulationInput::Qpsk { chip_rate_khz, rate_mode } => {
+        Some(ModulationInput::Qpsk { chip_rate_khz, rate_mode }) => {
             Modulation::Qpsk { fchip: index_of(&CHIP_RATES_KHZ, Some(chip_rate_khz), 0, "modulation.chip_rate_khz")?, mode: rate_mode }
         }
-        ModulationInput::Fsk { symbol_rate_khz, modulation_index, order, bt, fec, whitening, preamble } => {
+        Some(ModulationInput::Fsk { symbol_rate_khz, modulation_index, order, bt, fec, whitening, preamble }) => {
             let base = match now.modulation {
                 Modulation::Fsk { srate, midx, mord, bt, fec, dw, preamble } => (srate, midx, mord, bt, fec, dw, preamble),
                 _ => (3, 3, 0, 0, false, true, 8),
@@ -655,11 +673,11 @@ fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
         }
     };
     Ok(BandConfig {
-        frequency_hz: input.frequency_hz,
-        channel: input.channel,
-        channel_spacing_hz: input.channel_spacing_hz,
+        frequency_hz: input.frequency_hz.unwrap_or(now.frequency_hz),
+        channel: input.channel.unwrap_or(now.channel),
+        channel_spacing_hz: input.channel_spacing_hz.unwrap_or(now.channel_spacing_hz),
         modulation,
-        tx_power: input.tx_power,
+        tx_power: input.tx_power.unwrap_or(now.tx_power),
         fcs: input.fcs.unwrap_or(now.fcs),
         cca: input.cca.map_or(now.cca, |cca| Cca { enabled: cca.enabled, threshold_dbm: cca.threshold_dbm, listen_us: cca.listen_us, retries: cca.retries, backoff_us: cca.backoff_us }),
         frontend: input.frontend.map_or(now.frontend, |frontend| Frontend { agc_map: frontend.agc_map, agc_target: frontend.agc_target, lna_bypass: frontend.lna_bypass }),
@@ -670,15 +688,9 @@ fn merge(input: ConfigInput, now: &BandConfig) -> ApiResult<BandConfig> {
 #[serde(deny_unknown_fields)]
 pub struct ScopeQuery {
     scope: Option<String>,
-    /// For `scope=network`: switch at once rather than in [`SWITCH_IN`].
+    /// For `scope=network`: the shortest safe lead rather than the usual one.
     #[serde(default)]
     now: bool,
-}
-
-#[derive(Serialize)]
-struct SwitchView {
-    switch_at_ts_ms: i64,
-    nodes: usize,
 }
 
 /// `PUT /radio/bands/{band}[?scope=network]`
@@ -688,7 +700,12 @@ pub async fn put(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>
     let filter = input.filter;
     let config = merge(input, &now)?;
     match query.scope.as_deref() {
-        None | Some("node") => Ok(no_store(axum::Json(apply_here(&app, band, now, config, filter).await?))),
+        None | Some("node") => {
+            if super::radio_change::busy() {
+                return Err(ApiError::conflict("A change of the mesh band on every node is in progress; wait until it ends."));
+            }
+            Ok(no_store(axum::Json(apply_here(&app, band, now, config, filter).await?)))
+        }
         Some("network") => {
             if filter.is_some() {
                 return Err(ApiError::field("filter", "The filter belongs to each node's board; set it per node."));
@@ -699,7 +716,7 @@ pub async fn put(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>
             if !crate::provision::is_admin_device(&app).await {
                 return Err(ApiError::forbidden("not_admin_device", "Only the Kaonic Admin device can change the radio of every node."));
             }
-            // Against this board's limits; every node caps the change to its own as well.
+            // Each node also checks the change against its own board.
             let problems = config.validate(ranges(band), &band_limits(&app, band).await);
             if !problems.is_empty() {
                 return Err(ApiError::invalid(problems));
@@ -707,27 +724,25 @@ pub async fn put(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>
             if config.modulation == Modulation::Off {
                 return Err(ApiError::field("modulation", "The mesh band cannot be switched off."));
             }
-            let switch_in = if query.now { SWITCH_NOW } else { SWITCH_IN };
-            let message = radio_config::encode_switch(switch_in, &config);
-            let mut queue = std::collections::VecDeque::from([Message { kind: Kind::Control, stream: STREAM_RADIO, payload: message }]);
-            let (Some(packet), _) = kaonic_mux::pack(&mut queue, 799) else { return Err(ApiError::internal()) };
-            let mut nodes = 0;
-            if let Some(links) = app.links.get() {
-                for peer in links.established() {
-                    if links.send(&peer, &packet).await {
-                        nodes += 1;
-                    }
-                }
+            if PENDING.lock().expect("radio pending lock").is_some() {
+                return Err(ApiError::conflict("A change of the mesh band is in progress; wait until it ends."));
             }
-            let at_ts_ms = schedule(band, now, config, switch_in);
-            log::info!("radio: the mesh band changes on {nodes} node(s) and here in {switch_in} s");
-            let audit_detail = format!("{} on {nodes} node(s)", band.interface);
-            let stamp = crate::clock::now();
-            let _ = app.store.call(move |c| kaonic_store::audit::record(c, stamp, "admin", "radio.switch", &audit_detail)).await;
-            Ok((StatusCode::ACCEPTED, no_store(axum::Json(SwitchView { switch_at_ts_ms: at_ts_ms, nodes }))).into_response())
+            let started = super::radio_change::start(&app, band, now, config, query.now).await?;
+            Ok((StatusCode::ACCEPTED, no_store(axum::Json(started))).into_response())
         }
         Some(_) => Err(ApiError::field("scope", "Use node or network.")),
     }
+}
+
+/// `DELETE /radio/bands/{band}/switch`: calls off the change of the mesh band on every node.
+/// Before the switch nobody moves; after it this device and the nodes go back.
+pub async fn cancel_switch(State(app): State<App>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Response> {
+    let band = band(&id)?;
+    if !super::radio_change::cancel(band) {
+        return Err(ApiError::not_found("No change of this band is in progress on this device."));
+    }
+    super::radio_change::tick(&app).await;
+    Ok(no_store(axum::Json(band_view(&app, band).await)))
 }
 
 /// Applies a configuration on this node only and returns the band as the API shows it.
@@ -762,7 +777,37 @@ pub(crate) async fn apply_remote(app: &App, band_id: &str, input: serde_json::Va
     let now = current(app, band).await;
     let filter = input.filter;
     let config = merge(input, &now)?;
+    if mesh_band(app).is_some_and(|mesh| std::ptr::eq(mesh, band)) && radio_switch::is_hard(radio_switch::diff(&now, &config)) {
+        return Err(cuts_off());
+    }
+    if super::radio_change::busy() {
+        return Err(ApiError::conflict("A change of the mesh band on every node is in progress; wait until it ends."));
+    }
     apply_here(app, band, now, config, filter).await
+}
+
+fn cuts_off() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "cuts_off_node",
+        "This would move the node off the mesh's frequency, channel or modulation and cut it off. Change the mesh band on every node at once instead; TX power, CCA and the front end can be set per node.",
+    )
+}
+
+/// Refuses, before a per-node job goes out, a change that would cut the node off the mesh.
+pub(crate) async fn check_remote(app: &App, band_id: &str, input: &Value) -> ApiResult<()> {
+    let band = band(band_id)?;
+    let Some(mesh) = mesh_band(app) else { return Ok(()) };
+    if mesh.id != band.id {
+        return Ok(());
+    }
+    let input: ConfigInput = serde_json::from_value(input.clone()).map_err(|error| ApiError::bad_request(format!("The radio settings are not valid: {error}.")))?;
+    let now = current(app, band).await;
+    let config = merge(input, &now)?;
+    if radio_switch::is_hard(radio_switch::diff(&now, &config)) {
+        return Err(cuts_off());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -789,17 +834,13 @@ pub(crate) async fn all_bands(app: &App) -> Vec<Value> {
     bands
 }
 
-fn schedule(band: &'static Band, previous: BandConfig, next: BandConfig, switch_in: u16) -> i64 {
-    let at = Instant::now() + Duration::from_secs(u64::from(switch_in));
-    let at_ts_ms = crate::clock::now_ms() + i64::from(switch_in) * 1000;
-    *PENDING.lock().expect("radio pending lock") = Some(Pending { band, switch: Switch::new(previous, next, at), at_ts_ms, switched_unix: None, rx_at_switch: None });
-    at_ts_ms
-}
-
 /// Network-wide changes arriving from the admin, the pending change's clock, and the filter check.
 pub fn spawn(app: App) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // Network changes are timed to a fraction of a second; the rest runs once a second.
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        // After a slow step, carry on rather than firing the missed ticks back to back.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut received = app.links.get().map(|links| links.subscribe());
         let mut ticks: u64 = 0;
         loop {
@@ -815,12 +856,16 @@ pub fn spawn(app: App) {
                     }
                 }
                 _ = tick.tick() => {
+                    super::radio_change::tick(&app).await;
+                    ticks += 1;
+                    if !ticks.is_multiple_of(5) {
+                        continue;
+                    }
                     if received.is_none() {
                         received = app.links.get().map(|links| links.subscribe());
                     }
                     step(&app).await;
-                    ticks += 1;
-                    if ticks % FILTER_RECONCILE_SECS == 0 {
+                    if ticks.is_multiple_of(5 * FILTER_RECONCILE_SECS) {
                         reconcile_filters(&app).await;
                     }
                 }
@@ -830,9 +875,13 @@ pub fn spawn(app: App) {
 }
 
 async fn on_message(app: &App, peer: &str, packet: &[u8]) {
+    super::radio_change::note_packet(peer);
     let Ok(frames) = kaonic_mux::parse(packet) else { return };
     for frame in frames {
         if frame.kind != Kind::Control || frame.stream != STREAM_RADIO {
+            continue;
+        }
+        if super::radio_change::on_frame(app, peer, frame.payload).await {
             continue;
         }
         // Only our admin may change the radio of this node.
@@ -846,6 +895,10 @@ async fn on_message(app: &App, peer: &str, packet: &[u8]) {
             continue;
         }
         let Some((in_secs, config)) = radio_config::decode_switch(frame.payload) else { continue };
+        // The admin's newer change wins.
+        if super::radio_change::following() {
+            continue;
+        }
         // An admin on older software may ask for more power than this node allows.
         let Some(band) = mesh_band(app) else { continue };
         let limits = band_limits(app, band).await;
@@ -954,7 +1007,7 @@ pub async fn put_mesh_radio(State(app): State<App>, Admin(_): Admin, Json(input)
     if std::ptr::eq(from, to) {
         return Ok(no_store(axum::Json(MeshRadioView { module: to.module, interface: to.interface, restarting: false })));
     }
-    if PENDING.lock().expect("radio pending lock").is_some() {
+    if PENDING.lock().expect("radio pending lock").is_some() || super::radio_change::busy() {
         return Err(ApiError::conflict("A change of the mesh band is in progress; wait until it ends."));
     }
     if !std::path::Path::new(&format!("/sys/class/net/{}", to.interface)).exists() {

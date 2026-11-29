@@ -30,8 +30,16 @@ const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
 #[cfg(target_os = "linux")]
 const SEND_BUFFER: libc::c_int = 9 * 1024;
 /// What the driver reports when it has no signal strength for the frame.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RSSI_INVALID: i32 = -128;
+
+/// A driver RSSI reading in dBm, or None when it carries no level. Some drivers report 0 or -1
+/// for every frame, so those count as unknown; boards side by side do receive above 0 dBm.
+#[cfg(any(target_os = "linux", test))]
+fn rssi_reading(value: i32) -> Option<i8> {
+    (value != RSSI_INVALID && value != 0 && value != -1).then(|| value.clamp(i8::MIN as i32, i8::MAX as i32) as i8)
+}
+
 /// The largest PHY frame the transceiver sends.
 pub const FRAME_SIZE: usize = 2048;
 
@@ -306,8 +314,20 @@ impl PacketSocket {
 
     fn last_rssi(&self) -> Option<i8> {
         let value: i32 = std::fs::read_to_string(&self.rssi_path).ok()?.trim().parse().ok()?;
-        // On some hardware the driver reports 0 or -1 for every frame (it misreads the chip); no
-        // received frame is that strong, so anything above -10 dBm counts as unknown.
-        (value != RSSI_INVALID && value < -10).then(|| value.clamp(i8::MIN as i32, i8::MAX as i32) as i8)
+        rssi_reading(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strong_signals_are_kept_and_the_driver_s_placeholders_are_not() {
+        assert_eq!(super::rssi_reading(-4), Some(-4));
+        assert_eq!(super::rssi_reading(-95), Some(-95));
+        assert_eq!(super::rssi_reading(0), None);
+        assert_eq!(super::rssi_reading(-1), None);
+        assert_eq!(super::rssi_reading(-128), None);
+        assert_eq!(super::rssi_reading(-300), Some(-128));
+        assert_eq!(super::rssi_reading(2), Some(2), "side by side, above 0 dBm");
     }
 }
