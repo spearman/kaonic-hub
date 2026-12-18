@@ -4,40 +4,59 @@ info:
   version: 1.0.0-draft.2
   summary: What a plugin can use on its node and across the mesh. Wrapped by the kaonic-hub-plugin SDK.
   description: |
-    Served by the hub on a Unix socket of the plugin's own, `/run/kaonic-hub/plugins/<id>.sock`
-    (owned by the plugin's user, 0600); the installer tells every plugin in
-    `KAONIC_HUB_API=unix:<path>`. HTTP/1.1 on that socket (any `Host`). The hub answers only
-    the plugin's user on it (`SO_PEERCRED`), and only that plugin's token: another plugin's
-    token is `401` there. The socket appears within moments of an install (at most 30 s)
-    and goes when the plugin is removed; connect again if it is not there yet.
+    ## Getting started
 
-    **Limits.** At most 16 connections at once per socket (more are closed unanswered), the
-    request headers within 20 s, a whole request within 30 s, and at most 4 `/events`
-    WebSockets per plugin (`429` code `too_many_sockets`).
+    - **Socket**: the hub serves each plugin on its own Unix socket,
+      `/run/kaonic-hub/plugins/<id>.sock` (the plugin's user, 0600), named in
+      `KAONIC_HUB_API=unix:<path>`. HTTP/1.1, any `Host`. It appears within 30 s of an install
+      and goes when the plugin is removed; connect again if it is not there yet.
+    - **Token**: every request sends `Authorization: Bearer <token>`, read from the file in
+      `KAONIC_PLUGIN_TOKEN`. The installer signs it with the plugin's id and permissions, so a
+      plugin never names itself. Only the plugin's own user (`SO_PEERCRED`) and token are
+      accepted on its socket. Removing, reinstalling or rolling back the plugin issues a new
+      token; the old one stops working at once through the hub, otherwise within 30 s.
+    - **Permission**: `/messages`, `/nodes/{node}/messages`, `/broadcast` and `/events` need
+      `mesh` (else 403 `missing_permission`).
+    - **Limits**: 16 connections per socket (more are closed unanswered), request headers
+      within 20 s, a whole request within 30 s, 4 `/events` sockets per plugin.
 
-    Every request carries the plugin's token:
-    `Authorization: Bearer <token>`, read from the file in `KAONIC_PLUGIN_TOKEN`. The token
-    says which plugin it is and what it may do (signed by the installer), so a plugin never
-    names itself: everything here is its own. A token stops working when the plugin is
-    removed, reinstalled or rolled back (a new token is issued); through the hub that is at
-    once, otherwise within 30 s.
+    ## Nodes and messages
 
-    **Nodes and messages.** The hub keeps one authenticated link to every trusted node and
-    lends it out. A plugin talks to *the same plugin on other nodes*: a message to a node
-    is delivered to that node's copy of the plugin, if it runs (has its `/events` socket
-    open) and has the `mesh` permission. Traffic only ever goes between nodes the admin
-    trusts, and `from` of a message over a link is always the real sender. On the air a
-    plugin is named by the first 8 bytes of sha256 of its id; if two plugins on a node ever
-    share that name, nothing is delivered on it and sending is `409 ambiguous_name`.
+    The hub keeps one authenticated link to every trusted node and lends it out. A plugin
+    talks to *the same plugin on other nodes*: a message is delivered to that node's copy if
+    it runs (has `/events` open) and has `mesh`. Traffic only goes between nodes the admin
+    trusts, and `from` over a link is always the real sender. On the air a plugin is named by
+    the first 8 bytes of sha256 of its id; if two plugins on a node share that name, nothing
+    is delivered on it and sending is 409 `ambiguous_name`.
 
-    **Sharing the radio.** The hub decides what goes on air: link control, voice and hub
-    services first, plugins last. Each plugin has an airtime budget (`limits.airtime_share`
-    of the channel, 10 % by default), a queue of `limits.queue` messages (the oldest is
-    dropped when it is full, or when it waited 30 s) and a largest message
-    (`limits.max_message`, one link packet). While the channel is very busy, plugins wait.
+    ## Sharing the radio
 
-    Needs the `mesh` permission for `/messages`, `/nodes/{node}/messages`, `/broadcast` and
-    `/events`; `403` with code `missing_permission` otherwise.
+    The hub decides what goes on air: link control, voice and hub services first, plugins
+    last. Each plugin has an airtime budget (`limits.airtime_share` of the channel, 10 % by
+    default), a queue of `limits.queue` messages (the oldest is dropped when it is full or
+    has waited 30 s) and a largest message (`limits.max_message`, one link packet). While
+    the channel is very busy, plugins wait.
+
+    ## Errors
+
+    Errors are `{"code": "...", "message": "..."}`, with `details.fields` (field → message) on
+    some 422s. 401 and 503 can answer any operation.
+
+    | Status | Code | Meaning |
+    |---|---|---|
+    | 400 | `bad_request` | The body is not JSON |
+    | 401 | `unauthenticated` | Bad, removed or replaced token |
+    | 403 | `missing_permission` | The plugin lacks the permission |
+    | 404 | `not_found` | No such node, key or endpoint |
+    | 408 | `timeout` | The request took longer than 30 s |
+    | 409 | `conflict` | This node has no group key yet |
+    | 409 | `ambiguous_name` | Another plugin here has the same mesh name |
+    | 413 | `too_large`, `store_full`, `payload_too_large` | Too large, or the store is full |
+    | 422 | `validation_failed` | Invalid (unknown or missing field, bad base64, a key or value that is not allowed) |
+    | 429 | `busy` | Reserved: a full queue drops its oldest message instead |
+    | 429 | `too_many_sockets` | The plugin already has 4 event sockets open |
+    | 500 | `internal` | Unexpected failure in the hub |
+    | 503 | `installer_unavailable` | The installer is not running, so tokens cannot be checked |
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
@@ -47,15 +66,18 @@ servers:
 security:
   - token: []
 tags:
-  - name: node
-  - name: mesh
-  - name: store
+  - name: Node
+    description: Who this plugin is and the node it runs on.
+  - name: Mesh
+    description: The trusted nodes, messages to the same plugin on them, broadcasts and events.
+  - name: Store
+    description: A small JSON key-value store of the plugin's own, kept by the hub.
 paths:
   /self:
     get:
-      tags: [node]
+      tags: [Node]
       operationId: getSelf
-      summary: This plugin and the node it runs on.
+      summary: Get this plugin and the node it runs on
       responses:
         '200':
           description: Who we are.
@@ -64,9 +86,9 @@ paths:
         '503': { $ref: '#/components/responses/Error' }
   /nodes:
     get:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: listNodes
-      summary: The trusted nodes of the network, with link state and whether they run this plugin.
+      summary: List trusted nodes, their link state and whether they run this plugin
       responses:
         '200':
           description: Nodes, sorted by id.
@@ -76,9 +98,9 @@ paths:
     parameters:
       - { $ref: '#/components/parameters/Node' }
     get:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: getNode
-      summary: One trusted node.
+      summary: Get one trusted node
       responses:
         '200':
           description: The node.
@@ -88,9 +110,9 @@ paths:
     parameters:
       - { $ref: '#/components/parameters/Node' }
     post:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: sendToNode
-      summary: Send a message to this plugin on one node.
+      summary: Send a message to this plugin on one node
       description: |
         Queued and sent over the node's link, best effort. The answer says it was queued;
         `sent` or `dropped` follow on the event stream with the same `id`.
@@ -103,14 +125,14 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Queued' } } }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
-        '429': { $ref: '#/components/responses/Error' }
   /messages:
     post:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: sendToAll
-      summary: Send a message to this plugin on every linked node that runs it.
+      summary: Send a message to this plugin on every linked node that runs it
       description: One `id` for all; `sent` and `dropped` come once per node, with `node` set.
       requestBody:
         required: true
@@ -120,19 +142,19 @@ paths:
           description: Queued, once per node (`nodes` may be 0).
           content: { application/json: { schema: { $ref: '#/components/schemas/Queued' } } }
         '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
-        '429': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /broadcast:
     post:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: broadcast
-      summary: One radio transmission heard by every neighbour (one hop), encrypted with the group key.
+      summary: Broadcast one transmission to every neighbour (one hop)
       description: |
-        For voice and other one-to-many traffic, on the GROUP channel push-to-talk uses (the
-        packets are tagged so push-to-talk ignores them). Relaying further is the plugin's
-        job. At most `limits.max_broadcast` bytes. Each broadcast carries a random nonce;
-        a receiving hub drops one it has heard in the last 30 minutes (and last 4096
-        broadcasts), so a recorded broadcast replayed later than that is delivered again.
+        Encrypted with the group key, on the GROUP channel push-to-talk uses (tagged so
+        push-to-talk ignores it); relaying further is the plugin's job. At most
+        `limits.max_broadcast` bytes. A receiving hub drops a nonce it heard in the last
+        30 minutes (and last 4096 broadcasts); a replay later than that is delivered again.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: '#/components/schemas/Outgoing' } } }
@@ -143,39 +165,36 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
-        '429': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /events:
     get:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: events
-      summary: WebSocket of events; messages can also be sent on it.
+      summary: Open the event WebSocket, which also sends messages
       description: |
-        Upgrades to a WebSocket. Text frames are JSON `Event`s from the hub. While a socket is
-        open the plugin counts as running on the mesh: other nodes hear `plugin_up`, and
-        messages for it are delivered. At most 4 at once per plugin; a fifth is `429` with
-        code `too_many_sockets`.
-
-        The plugin may send `SocketOutgoing` objects, the same as the POSTs above without a
-        round trip per message. Each is answered with `queued` (its `id`) or `refused`, with
-        the plugin's `ref` echoed. The socket closes when the token stops working.
+        Text frames are JSON `Event`s. While a socket is open the plugin counts as running on
+        the mesh: other nodes hear `plugin_up`, and messages for it are delivered. At most 4
+        per plugin. The plugin may send `SocketOutgoing` objects (the POSTs without a round
+        trip each); each is answered `queued` or `refused` with its `ref` echoed. An open
+        socket is closed within about 90 s of its token being replaced or the plugin removed.
       responses:
         '101': { description: Switching to WebSocket. }
         '403': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
   /stats:
     get:
-      tags: [mesh]
+      tags: [Mesh]
       operationId: getStats
-      summary: This plugin's mesh use.
+      summary: Get this plugin's mesh use
       responses:
         '200':
           description: Counters since the hub started.
           content: { application/json: { schema: { $ref: '#/components/schemas/Stats' } } }
   /store:
     get:
-      tags: [store]
+      tags: [Store]
       operationId: listKeys
-      summary: Keys in this plugin's store.
+      summary: List the keys in this plugin's store
       responses:
         '200':
           description: Keys, sorted.
@@ -187,18 +206,19 @@ paths:
         required: true
         schema: { $ref: '#/components/schemas/Key' }
     get:
-      tags: [store]
+      tags: [Store]
       operationId: getValue
-      summary: One value.
+      summary: Get one value
       responses:
         '200':
           description: The value as stored.
           content: { application/json: { schema: {} } }
         '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
     put:
-      tags: [store]
+      tags: [Store]
       operationId: putValue
-      summary: Store any JSON value.
+      summary: Store any JSON value
       description: At most `limits.store.max_value` bytes; `max_bytes` (keys and values) and `max_keys` per plugin.
       requestBody:
         required: true
@@ -208,11 +228,12 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
     delete:
-      tags: [store]
+      tags: [Store]
       operationId: deleteValue
-      summary: Delete a value.
+      summary: Delete a value
       responses:
         '204': { description: 'Deleted, or there was none.' }
+        '422': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     token:
@@ -227,14 +248,7 @@ components:
       schema: { $ref: '#/components/schemas/NodeId' }
   responses:
     Error:
-      description: |
-        `401` bad, removed or replaced token; `403` the plugin lacks the permission
-        (`missing_permission`); `404` no such node or key; `409` this node has no group key
-        yet (`conflict`), or another plugin here has the same mesh name (`ambiguous_name`);
-        `413` too large (`too_large`) or the store is full (`store_full`); `422` invalid
-        (bad base64, a key or value that is not allowed); `429` the message could not be queued
-        (`busy`) or the plugin has 4 event sockets open (`too_many_sockets`); `503` the installer is not running, so tokens cannot be checked
-        (`installer_unavailable`).
+      description: An error; the status and `code` are listed under Errors in the introduction.
       content:
         application/json:
           schema:
@@ -243,6 +257,10 @@ components:
             properties:
               code: { type: string }
               message: { type: string }
+              details:
+                type: object
+                properties:
+                  fields: { type: object, additionalProperties: { type: string }, description: Field → message. }
   schemas:
     NodeId:
       type: string
@@ -357,23 +375,23 @@ components:
             node:
               description: The node it was for; null for a broadcast.
               oneOf: [{ $ref: '#/components/schemas/NodeId' }, { type: 'null' }]
-            reason: { type: string, enum: [queue_full, too_large, no_link, over_budget, not_running], description: Only on `dropped`. }
+            reason: { type: string, enum: [queue_full, no_link, over_budget], description: Only on `dropped`. }
         - title: congestion
           type: object
           required: [type, level]
           properties:
             type: { const: congestion }
-            level: { type: number, description: 'How busy the channel is, 0-1. Sent when it crosses 0.7 either way; slow down above it.' }
+            level: { type: number, description: 'How busy the channel is, 0-1. Sent when it crosses 0.7 either way, and while above it each time it moves by 0.1 or more; slow down above it.' }
         - title: answer
           description: The answer to a `SocketOutgoing`.
           type: object
           required: [type, ref]
           properties:
             type: { enum: [queued, refused] }
-            ref: { description: As sent. }
+            ref: { description: As sent; null if none was sent or the frame could not be read. }
             id: { type: integer, description: On `queued`. }
             nodes: { type: integer, description: On `queued`. }
-            code: { type: string, description: 'On `refused`, as the error codes above.' }
+            code: { type: string, description: 'On `refused`; see Errors in the introduction. `bad_request` for a frame that is not a `SocketOutgoing`.' }
             message: { type: string, description: On `refused`. }
     Stats:
       type: object

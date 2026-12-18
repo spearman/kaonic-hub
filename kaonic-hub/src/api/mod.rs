@@ -7,17 +7,25 @@ mod events;
 mod forward;
 mod jobs;
 mod links;
-mod network;
+pub(crate) mod network;
+mod os;
 mod peers;
+mod ping;
 mod core_icons;
+mod logs;
+pub mod media;
 mod report;
-mod plugins;
+mod telemetry;
+pub(crate) mod plugins;
 pub mod software;
 mod ptt;
 pub mod radio;
 pub mod radio_bands;
+pub(crate) mod radio_change;
 mod radio_test;
 mod remote;
+mod speed_test;
+mod ui;
 pub mod vpn;
 mod wifi;
 
@@ -31,10 +39,10 @@ use axum::{Extension, Router};
 use serde::de::DeserializeOwned;
 
 pub use account::{BOOT_IDENTITY, NODE_IDENTITY, TRUST_ALLOWLIST, TRUST_OWN, TRUST_ROOT};
-pub use account::{become_member, ensure_codename, node_info, our_admin};
+pub use account::{CODENAME, become_member, ensure_codename, is_set_up, node_info, our_admin};
 pub(crate) use device::schedule_factory_reset;
 pub use jobs::Jobs;
-pub use network::state as network_state;
+pub use network::{publish as publish_network, state as network_state};
 pub use peers::publish as publish_peer;
 
 use crate::app::App;
@@ -69,8 +77,18 @@ pub fn router(app: App) -> Router {
         .route("/device/factory-reset", post(device::factory_reset))
         .route("/system/metrics", get(device::metrics))
         .route("/system/time", get(device::time).put(device::set_time))
+        .route("/system/time/sync", post(device::sync_time))
         .route("/system/services", get(device::services))
+        .route("/system/discovery", get(crate::mdns::get).patch(crate::mdns::patch))
+        .route("/system/services/{unit}/restart", post(device::restart_service))
         .route("/system/report", get(report::get))
+        .route("/system/logs", get(logs::tail))
+        .route("/system/logs/download", get(logs::download))
+        .route("/system/telemetry", get(telemetry::status))
+        .route("/system/telemetry/start", post(telemetry::start))
+        .route("/system/telemetry/stop", post(telemetry::stop))
+        .route("/system/telemetry/download", get(telemetry::download))
+        .route("/ui/pages", get(ui::pages).put(ui::set_pages))
         // A/B boot slots and kernel install
         .route("/system/boot", get(boot::get))
         .route("/system/boot/next", put(boot::set_next))
@@ -80,11 +98,16 @@ pub fn router(app: App) -> Router {
         )
         .route("/system/boot/kernel/staged", get(boot::staged).delete(boot::discard))
         .route("/system/boot/kernel/install", post(boot::install))
+        // OS updates from a release bundle, streamed to a file within its own limit
+        .route("/system/os", get(os::get))
+        .route("/system/os/upload", post(os::upload).delete(os::discard))
+        .route("/system/os/install", post(os::install))
         // network and Wi-Fi
         .route(
             "/network",
             get(network::get_network).patch(network::patch_network),
         )
+        .route("/network/sharing", get(network::get_sharing).put(network::put_sharing))
         .route("/network/wifi", get(wifi::get_wifi))
         .route(
             "/network/wifi/scan",
@@ -109,23 +132,34 @@ pub fn router(app: App) -> Router {
         .route("/peers/{peer_id}/remote/ptt", patch(remote::ptt))
         .route("/peers/{peer_id}/remote/vpn/uplink", put(remote::uplink))
         .route("/peers/{peer_id}/remote/vpn/gateway", put(remote::gateway))
+        .route("/peers/{peer_id}/remote/network", get(remote::network).patch(remote::patch_network))
         .route("/peers/{peer_id}/remote/shell", get(remote::shell))
         .route("/peers/{peer_id}/remote/shell/ticket", post(remote::shell_ticket))
         .route("/peers/{peer_id}/remote/factory-reset", post(remote::factory_reset))
+        .route("/peers/{peer_id}/speed-test", post(speed_test::start))
         .route("/remote/jobs", post(remote::start_jobs))
+        .route("/remote/packages", post(remote::upload_package))
         .route("/bearers", get(peers::bearers))
         .route("/radio/bands", get(radio_bands::list))
         .route("/radio/bands/{band}", get(radio_bands::get).put(radio_bands::put))
         .route("/radio/bands/{band}/filter", put(radio_bands::put_filter))
+        .route("/radio/bands/{band}/switch", axum::routing::delete(radio_bands::cancel_switch))
         .route("/radio/bands/{band}/test", get(radio_test::get).post(radio_test::start))
         .route("/radio/bands/{band}/test/stop", post(radio_test::stop))
         .route("/radio/mesh", put(radio_bands::put_mesh_radio))
         .route("/radio/stats", get(radio::stats))
+        .route("/radio/adaptation", get(radio_bands::adaptation))
+        .route("/radio/adaptation/history", get(radio_bands::adaptation_history))
         .route("/radio/frames", get(radio::frames))
         .route("/links", get(links::list))
+        .route("/media/capabilities", get(media::capabilities))
+        .route("/media/session", get(media::session).put(media::start).delete(media::stop))
+        .route("/media/preview", get(media::preview))
         .route("/ptt", get(ptt::get))
         .route("/ptt/settings", patch(ptt::patch_settings))
         .route("/ptt/test-tone", post(ptt::test_tone))
+        .route("/ptt/test/capture", post(ptt::mic_test))
+        .route("/ptt/test/capture/play", post(ptt::mic_replay))
         .route("/ptt/devices", get(ptt::devices))
         .route("/ptt/key", post(ptt::key))
         .route("/ptt/unkey", post(ptt::unkey))
@@ -148,6 +182,7 @@ pub fn router(app: App) -> Router {
         .route("/vpn/gateway", put(vpn::put_gateway))
         .route("/vpn/forward", get(forward::get).put(forward::put))
         .route("/vpn/packets", get(vpn::packets))
+        .route("/vpn/ping", post(ping::ping))
         .route("/vpn/capture", get(vpn::capture_state).post(vpn::capture_start))
         .route("/vpn/capture/stop", post(vpn::capture_stop))
         .route("/vpn/capture/packets", get(vpn::capture_packets))
@@ -171,7 +206,7 @@ pub fn router(app: App) -> Router {
         .route("/software/core/{id}", post(software::update_launched))
         // jobs and events
         .route("/jobs", get(jobs::list))
-        .route("/jobs/{id}", get(jobs::get_job))
+        .route("/jobs/{id}", get(jobs::get_job).delete(jobs::cancel))
         .route("/events", get(events::socket))
         .fallback(not_here)
         .with_state(app)

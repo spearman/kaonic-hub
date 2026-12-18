@@ -43,11 +43,25 @@ pub(crate) enum Op {
     Uplink { uplink: Value },
     /// Share this node's internet with the mesh (as `PUT /vpn/gateway` takes it).
     Gateway { gateway: Value },
+    /// The node's `/network`, after applying `patch` (as `PATCH /network` takes it) if given.
+    Network {
+        #[serde(default)]
+        patch: Option<Value>,
+    },
     Restart {},
     Reboot {},
-    Update {},
+    /// Install the hub package received by the transfer `transfer` (its id, in hex).
+    Update {
+        transfer: String,
+        #[serde(default)]
+        allow_downgrade: bool,
+    },
     /// Erase the node and return it to setup, so another admin may provision it.
     FactoryReset {},
+    /// Serve a speed test for the admin (`crate::speedtest`).
+    SpeedTestStart { plan: Value },
+    /// End the speed test `session` and answer with what this node measured.
+    SpeedTestStop { session: u32 },
 }
 
 enum Input {
@@ -164,7 +178,7 @@ async fn answer(app: &App, peer: &str, req: u32, op: &[u8]) {
     let op = serde_json::from_slice::<Op>(op).map_err(|_| ApiError::bad_request("This node does not know that operation. Update it."));
     let label = op.as_ref().map(op_name).unwrap_or("unknown");
     let outcome = match op {
-        Ok(op) => run(app, op).await,
+        Ok(op) => run(app, peer, op).await,
         Err(error) => Err(error),
     };
     let (ok, body) = match &outcome {
@@ -206,14 +220,23 @@ fn op_name(op: &Op) -> &'static str {
         Op::Ptt { .. } => "ptt",
         Op::Uplink { .. } => "uplink",
         Op::Gateway { .. } => "gateway",
+        Op::Network { .. } => "network",
         Op::Restart {} => "restart",
         Op::Reboot {} => "reboot",
-        Op::Update {} => "update",
+        Op::Update { .. } => "update",
         Op::FactoryReset {} => "factory_reset",
+        Op::SpeedTestStart { .. } => "speed_test_start",
+        Op::SpeedTestStop { .. } => "speed_test_stop",
     }
 }
 
-async fn run(app: &App, op: Op) -> ApiResult<Value> {
+/// An error of an operation the admin may meet on older hubs: never a plain `bad_request`,
+/// which the admin reads as a hub without the operation.
+fn known_op(error: ApiError) -> ApiError {
+    if error.code == "bad_request" { ApiError { code: "refused", ..error } } else { error }
+}
+
+async fn run(app: &App, peer: &str, op: Op) -> ApiResult<Value> {
     match op {
         Op::Info {} => Ok(json!({
             "device": crate::api::device::device_json(app).await?,
@@ -242,6 +265,19 @@ async fn run(app: &App, op: Op) -> ApiResult<Value> {
             let body = serde_json::from_value(gateway).map_err(|_| ApiError::bad_request("These gateway settings are not valid."))?;
             crate::api::vpn::apply_gateway(app, body).await
         }
+        Op::Network { patch } => {
+            let state = match patch {
+                Some(patch) => {
+                    let patch = serde_json::from_value(patch).map_err(|_| ApiError::field("patch", "These network settings are not valid."))?;
+                    crate::api::network::apply_patch(app, patch).await.map_err(known_op)?
+                }
+                None => {
+                    let wifi = app.wifi.get().await.map_err(|_| ApiError::unavailable("not_running", "Wi-Fi is not running on this node."))?;
+                    crate::api::network::state(app, &wifi).await
+                }
+            };
+            Ok(serde_json::to_value(state)?)
+        }
         Op::Restart {} | Op::Reboot {} => {
             let reboot = matches!(op, Op::Reboot {});
             let just_started = if reboot { app.device.uptime_secs() < JUST_STARTED.as_secs() } else { STARTED.elapsed() < JUST_STARTED };
@@ -263,6 +299,8 @@ async fn run(app: &App, op: Op) -> ApiResult<Value> {
             }
             Ok(json!({}))
         }
+        Op::SpeedTestStart { plan } => crate::speedtest::server::start(app, peer, plan).await.map_err(known_op),
+        Op::SpeedTestStop { session } => crate::speedtest::server::stop(session).await,
         Op::FactoryReset {} => {
             // Answer first: the erase ends this process.
             let app = app.clone();
@@ -272,7 +310,15 @@ async fn run(app: &App, op: Op) -> ApiResult<Value> {
             });
             Ok(json!({}))
         }
-        Op::Update {} => Err(ApiError::unavailable("not_available", "Updating other nodes over the mesh is not available in this release.")),
+        Op::Update { transfer, allow_downgrade } => {
+            let package = super::transfer::received_package(app, &transfer)
+                .ok_or_else(|| ApiError::conflict("The update has not been received on this node."))?;
+            log::warn!("remote: the admin asked to install the hub update it sent ({transfer})");
+            // Through the hub's own update path: the same checks, and the old hub back if the
+            // new one does not come up.
+            let job = app.plugins().installer.update_hub(&package, allow_downgrade, Some("remote-admin")).await.map_err(crate::api::plugins::error)?;
+            Ok(serde_json::to_value(job)?)
+        }
     }
 }
 
@@ -397,6 +443,8 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Op>(r#"{"op":"uplink","uplink":{"enabled":true,"peer_id":null}}"#), Ok(Op::Uplink { .. })));
         assert!(matches!(serde_json::from_str::<Op>(r#"{"op":"gateway","gateway":{"enabled":false}}"#), Ok(Op::Gateway { .. })));
         assert!(serde_json::from_str::<Op>(r#"{"op":"uplink","enabled":true}"#).is_err());
+        assert!(matches!(serde_json::from_str::<Op>(r#"{"op":"speed_test_start","plan":{"session":1}}"#), Ok(Op::SpeedTestStart { .. })));
+        assert!(matches!(serde_json::from_str::<Op>(r#"{"op":"speed_test_stop","session":1}"#), Ok(Op::SpeedTestStop { session: 1 })));
     }
 
     #[test]
@@ -417,5 +465,15 @@ mod tests {
         state.sending.remove(&key(1));
         assert!(matches!(state.admit(&key(1)), Admit::Resend(_)));
         assert!(matches!(state.admit(&key(99)), Admit::Run), "a slot came free");
+    }
+
+    #[test]
+    fn the_network_op_parses_with_and_without_a_patch_and_nothing_else() {
+        let op: Op = serde_json::from_slice(br#"{"op":"network"}"#).unwrap();
+        assert!(matches!(op, Op::Network { patch: None }));
+        let op: Op = serde_json::from_slice(br#"{"op":"network","patch":{"sources":{"mesh_gateway":false}}}"#).unwrap();
+        assert!(matches!(&op, Op::Network { patch: Some(patch) } if patch["sources"]["mesh_gateway"] == false));
+        assert_eq!(op_name(&op), "network");
+        assert!(serde_json::from_slice::<Op>(br#"{"op":"network","extra":1}"#).is_err());
     }
 }

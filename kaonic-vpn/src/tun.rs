@@ -30,12 +30,12 @@ pub fn add_route(name: &str, prefix: &Cidr) -> io::Result<()> {
 }
 
 /// Adds an uplink route into the tunnel with the given metric (`0.0.0.0/0` for default).
-pub fn add_uplink_route(name: &str, prefix: &Cidr, metric: &str) -> io::Result<()> {
-    ip(&["route", "replace", &prefix.to_string(), "dev", name, "metric", metric])
+pub fn add_uplink_route(name: &str, prefix: &Cidr, metric: u32) -> io::Result<()> {
+    ip(&["route", "replace", &prefix.to_string(), "dev", name, "metric", &metric.to_string()])
 }
 
-pub fn remove_uplink_route(name: &str, prefix: &Cidr, metric: &str) -> io::Result<()> {
-    ip(&["route", "del", &prefix.to_string(), "dev", name, "metric", metric])
+pub fn remove_uplink_route(name: &str, prefix: &Cidr, metric: u32) -> io::Result<()> {
+    ip(&["route", "del", &prefix.to_string(), "dev", name, "metric", &metric.to_string()])
 }
 
 pub fn remove_route(name: &str, prefix: &Cidr) -> io::Result<()> {

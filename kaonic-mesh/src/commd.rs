@@ -1,4 +1,5 @@
-//! A small client for commd: read and set each radio's sub-GHz filter.
+//! A small client for commd: read and set each radio's sub-GHz filter, and read each
+//! module's default frequency settings and transmit power limits for the board.
 //!
 //! Speaks commd's control protocol over UDP (`127.0.0.1:9090`), written here so the hub does
 //! not build commd's crates.
@@ -20,32 +21,58 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:9090";
 /// commd's packet size and segments per message.
 const MTU: usize = 1400;
 const SEGMENTS: usize = 5;
+/// Datagram size the hub asks for, so each message arrives in one datagram.
+const DATAGRAM: usize = 4096;
 /// One message in flight at a time.
 const QUEUE: usize = 2;
 const PATTERN: u16 = 0xBACE;
 /// After no answer, commd is not asked again for this long.
 const QUIET: Duration = Duration::from_secs(10);
+/// commd forgets clients after 75 s of silence; reconnect before that.
+const RECONNECT: Duration = Duration::from_secs(60);
 
 type CtrlNetwork = Network<MTU, SEGMENTS, QUEUE, BinaryPacketCoder<MTU>>;
+type DatagramNetwork = Network<DATAGRAM, 1, QUEUE, BinaryPacketCoder<DATAGRAM>>;
 
 /// A filter and its passband.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
+    /// Name as commd reports it.
     pub label: String,
+    /// Lower edge of the passband, kHz.
     pub min_khz: u32,
+    /// Upper edge of the passband, kHz.
     pub max_khz: u32,
 }
 
 /// A module's filters, the selection (`None` is auto), the one in use, and its band ranges.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filters {
+    /// The module's filters; the other fields index into these.
     pub filters: Vec<Filter>,
+    /// The filter chosen, `None` for auto.
     pub selected: Option<u8>,
+    /// The filter in use now, if any.
     pub active: Option<u8>,
+    /// The sub-GHz band's range, kHz, if commd reports it.
     pub sub_ghz: Option<(u32, u32)>,
+    /// The 2.4 GHz band's range, kHz, if commd reports it.
     pub band_24: Option<(u32, u32)>,
 }
 
+/// A module's frequency settings until it is given others, as commd has them for the board:
+/// centre = `freq_hz + channel × spacing_hz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultConfig {
+    /// Channel 0 frequency, Hz.
+    pub freq_hz: u64,
+    /// Channel spacing, Hz.
+    pub spacing_hz: u64,
+    /// Channel number.
+    pub channel: u16,
+}
+
+/// Why a request to commd failed.
 #[derive(Debug)]
 pub enum Error {
     /// No answer, or no daemon.
@@ -56,19 +83,42 @@ pub enum Error {
     Protocol,
 }
 
+/// A client of one commd. Requests share one socket and go one at a time; after a request
+/// goes unanswered, commd is not asked again for a while.
 pub struct Commd {
     addr: SocketAddr,
+    /// Sent in the connect, e.g. `kaonic-hub/0.4.0`.
+    version: String,
     timeout: Duration,
     /// One socket for the hub's life.
-    socket: tokio::sync::Mutex<Option<UdpSocket>>,
+    link: tokio::sync::Mutex<Option<Link>>,
     quiet_until: Mutex<Option<Instant>>,
 }
 
+/// The socket to commd.
+struct Link {
+    socket: UdpSocket,
+    /// When the hub last connected.
+    connected: Option<Instant>,
+    network: Box<CtrlNetwork>,
+    datagrams: Box<DatagramNetwork>,
+    /// Start of the reassembly clock (monotonic, unlike the wall clock).
+    epoch: Instant,
+}
+
 impl Commd {
-    pub fn new(addr: SocketAddr) -> Self {
-        Self { addr, timeout: Duration::from_millis(300), socket: tokio::sync::Mutex::new(None), quiet_until: Mutex::new(None) }
+    /// A client of the commd at `addr`, introducing itself as `version`.
+    pub fn new(addr: SocketAddr, version: &str) -> Self {
+        Self {
+            addr,
+            version: version.to_owned(),
+            timeout: Duration::from_millis(300),
+            link: tokio::sync::Mutex::new(None),
+            quiet_until: Mutex::new(None),
+        }
     }
 
+    /// The module's filters, the selection and the one in use, and its band ranges.
     pub async fn filters(&self, module: usize) -> Result<Filters, Error> {
         // GetFiltersRequest { module }
         let mut request = Vec::new();
@@ -140,7 +190,68 @@ impl Commd {
         }
     }
 
+    /// The module's default frequency settings for this board. An older commd does not know
+    /// the message; its silence does not stop the other requests.
+    pub async fn default_config(&self, module: usize) -> Result<DefaultConfig, Error> {
+        // GetDefaultRadioConfigRequest { module }
+        let mut request = Vec::new();
+        variant(&mut request, "GetDefaultRadioConfigRequest");
+        array(&mut request, 1);
+        uint(&mut request, module as u64);
+        let reply = self.request_with(&request, false).await?;
+        let mut reader = Reader(&reply);
+        let (name, value) = reader.variant()?;
+        match (name.as_str(), value) {
+            ("GetDefaultRadioConfigResponse", true) => {
+                // GetDefaultRadioConfigResponse { module, config: RadioConfig { freq, channel_spacing, channel, bandwidth_filter } }
+                if reader.array()? != 2 {
+                    return Err(Error::Protocol);
+                }
+                reader.uint()?;
+                if reader.array()? != 4 {
+                    return Err(Error::Protocol);
+                }
+                let freq_hz = reader.uint()?;
+                let spacing_hz = reader.uint()?;
+                let channel = u16::try_from(reader.uint()?).map_err(|_| Error::Protocol)?;
+                Ok(DefaultConfig { freq_hz, spacing_hz, channel })
+            }
+            ("Error", false) => Err(Error::Refused),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    /// The highest TX power the module's board takes, per modulation. An older commd does
+    /// not know the message; its silence does not stop the other requests.
+    pub async fn radio_limits(&self, module: usize) -> Result<crate::radio_config::TxPowerLimits, Error> {
+        // GetRadioLimitsRequest { module }
+        let mut request = Vec::new();
+        variant(&mut request, "GetRadioLimitsRequest");
+        array(&mut request, 1);
+        uint(&mut request, module as u64);
+        let reply = self.request_with(&request, false).await?;
+        let mut reader = Reader(&reply);
+        let (name, value) = reader.variant()?;
+        match (name.as_str(), value) {
+            ("GetRadioLimitsResponse", true) => {
+                // GetRadioLimitsResponse { module, ofdm_tx_power, qpsk_tx_power, fsk_tx_power }
+                if reader.array()? != 4 {
+                    return Err(Error::Protocol);
+                }
+                reader.uint()?;
+                Ok(crate::radio_config::TxPowerLimits { ofdm: reader.powers()?, qpsk: reader.powers()?, fsk: reader.powers()? })
+            }
+            ("Error", false) => Err(Error::Refused),
+            _ => Err(Error::Protocol),
+        }
+    }
+
     async fn request(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        self.request_with(payload, true).await
+    }
+
+    /// `quiet`: whether silence makes the client stop asking for a while.
+    async fn request_with(&self, payload: &[u8], quiet: bool) -> Result<Vec<u8>, Error> {
         if self.quiet_until.lock().expect("commd lock").is_some_and(|until| Instant::now() < until) {
             return Err(Error::Unreachable);
         }
@@ -149,12 +260,16 @@ impl Commd {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(error)) => {
                 log::debug!("commd {}: {error}", self.addr);
-                self.go_quiet();
+                if quiet {
+                    self.go_quiet();
+                }
                 Err(Error::Unreachable)
             }
             Err(_) => {
                 log::debug!("commd {}: no answer", self.addr);
-                self.go_quiet();
+                if quiet {
+                    self.go_quiet();
+                }
                 Err(Error::Unreachable)
             }
         }
@@ -165,17 +280,65 @@ impl Commd {
     }
 
     async fn exchange(&self, payload: &[u8]) -> io::Result<Vec<u8>> {
-        let mut socket = self.socket.lock().await;
-        if socket.is_none() {
+        let mut link = self.link.lock().await;
+        if link.is_none() {
             let local: SocketAddr = if self.addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().expect("valid address");
-            let opened = UdpSocket::bind(local).await?;
-            opened.connect(self.addr).await?;
-            *socket = Some(opened);
+            let socket = UdpSocket::bind(local).await?;
+            socket.connect(self.addr).await?;
+            *link = Some(Link {
+                socket,
+                connected: None,
+                network: Box::new(CtrlNetwork::new(BinaryPacketCoder::new())),
+                datagrams: Box::new(DatagramNetwork::new(BinaryPacketCoder::new())),
+                epoch: Instant::now(),
+            });
         }
-        let socket = socket.as_ref().expect("socket opened");
+        let link = link.as_mut().expect("link opened");
+
+        let connected = match link.connected.take() {
+            Some(at) if at.elapsed() <= RECONNECT => at,
+            _ => {
+                self.connect(link).await?;
+                Instant::now()
+            }
+        };
+        // Restored only on success, so a failed request forces a reconnect.
+        let reply = link.ask(payload).await?;
+        link.connected = Some(connected);
+        Ok(reply)
+    }
+
+    /// Connects for config only (no frames), with large datagrams only when commd is on this
+    /// device. An older commd does not answer; the hub then continues without connecting.
+    async fn connect(&self, link: &mut Link) -> io::Result<()> {
+        // ConnectRequest { version, mtu, events }
+        let mut connect = Vec::new();
+        variant(&mut connect, "ConnectRequest");
+        array(&mut connect, 3);
+        string(&mut connect, &self.version);
+        uint(&mut connect, if self.addr.ip().is_loopback() { DATAGRAM } else { MTU } as u64);
+        connect.push(0xc2);
+        let Ok(reply) = tokio::time::timeout(self.timeout / 2, link.ask(&connect)).await else {
+            log::debug!("commd {}: no answer to the connect, asking without it", self.addr);
+            return Ok(());
+        };
+        // ConnectResponse { version, mtu }
+        let reply = reply?;
+        let mut reader = Reader(&reply);
+        let accepted = matches!(reader.variant(), Ok((name, true)) if name == "ConnectResponse")
+            && reader.array().is_ok_and(|len| len == 2)
+            && reader.str().is_ok()
+            && reader.uint().is_ok();
+        if accepted { Ok(()) } else { Err(io::Error::other("commd refused the connect")) }
+    }
+}
+
+impl Link {
+    /// Sends one request and waits for its answer, skipping anything else.
+    async fn ask(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
         // Drop what commd pushed meanwhile (it sends frames to its clients).
-        let mut buffer = vec![0u8; MTU];
-        while socket.try_recv(&mut buffer).is_ok() {}
+        let mut buffer = vec![0u8; DATAGRAM];
+        while self.socket.try_recv(&mut buffer).is_ok() {}
 
         let id = OsRng.next_u32();
         let mut message = Vec::with_capacity(12 + payload.len());
@@ -185,30 +348,42 @@ impl Commd {
         message.extend_from_slice(&0u32.to_le_bytes());
         message.extend_from_slice(payload);
 
-        let mut network = Box::new(CtrlNetwork::new(BinaryPacketCoder::new()));
         let mut frames = Box::new([Frame::<MTU>::new(); SEGMENTS]);
-        let segments = network.transmit(&message, OsRng, &mut frames[..]).map_err(|_| io::Error::other("message too large"))?;
+        let segments = self.network.transmit(&message, OsRng, &mut frames[..]).map_err(|_| io::Error::other("message too large"))?;
         for segment in segments {
-            socket.send(segment.as_slice()).await?;
+            self.socket.send(segment.as_slice()).await?;
         }
 
         let mut assembled = Box::new(FrameSegment::<MTU, SEGMENTS>::new());
+        let mut whole = Box::new(FrameSegment::<DATAGRAM, 1>::new());
         loop {
-            let length = socket.recv(&mut buffer).await?;
-            let now = now_ms();
-            let mut frame = Frame::<MTU>::new();
-            frame.copy_from_slice(&buffer[..length]);
-            if network.receive(now, &frame).is_err() {
-                continue;
-            }
-            while let Ok(packet) = network.process(now, &mut assembled) {
-                let bytes = packet.as_slice();
-                if bytes.len() < 12 || u16::from_le_bytes([bytes[0], bytes[1]]) != PATTERN {
+            let length = self.socket.recv(&mut buffer).await?;
+            let now = self.epoch.elapsed().as_millis() + 1;
+            let bytes = if length <= MTU {
+                let mut frame = Frame::<MTU>::new();
+                frame.copy_from_slice(&buffer[..length]);
+                if self.network.receive(now, &frame).is_err() {
                     continue;
                 }
-                if u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == id {
-                    return Ok(bytes[12..].to_vec());
+                match self.network.process(now, &mut assembled) {
+                    Ok(packet) => packet.as_slice().to_vec(),
+                    Err(_) => continue,
                 }
+            } else {
+                let mut frame = Box::new(Frame::<DATAGRAM>::new());
+                frame.copy_from_slice(&buffer[..length]);
+                if self.datagrams.receive(now, &frame).is_err() {
+                    continue;
+                }
+                match self.datagrams.process(now, &mut whole) {
+                    Ok(packet) => packet.as_slice().to_vec(),
+                    Err(_) => continue,
+                }
+            };
+            // Header: pattern u16, version u16, id u32, flags u32 (little-endian).
+            let Some((&[p0, p1, _, _, i0, i1, i2, i3, ..], body)) = bytes.split_first_chunk::<12>() else { continue };
+            if u16::from_le_bytes([p0, p1]) == PATTERN && u32::from_le_bytes([i0, i1, i2, i3]) == id {
+                return Ok(body.to_vec());
             }
         }
     }
@@ -328,6 +503,23 @@ impl Reader<'_> {
         u32::try_from(self.uint()?).map_err(|_| Error::Protocol)
     }
 
+    /// A TX power register value, 0 to 31.
+    fn power(&mut self) -> Result<u8, Error> {
+        u8::try_from(self.uint()?).ok().filter(|power| *power <= crate::radio_config::TX_POWER_REGISTER_MAX).ok_or(Error::Protocol)
+    }
+
+    /// A table of TX power values, one per rate: exactly `N` of them.
+    fn powers<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        if self.array()? != N {
+            return Err(Error::Protocol);
+        }
+        let mut powers = [0u8; N];
+        for power in &mut powers {
+            *power = self.power()?;
+        }
+        Ok(powers)
+    }
+
     fn option_u8(&mut self) -> Result<Option<u8>, Error> {
         if self.peek() == Some(0xc0) {
             self.byte()?;
@@ -348,9 +540,12 @@ impl Reader<'_> {
 
 /// A fake commd for tests: answers the filter messages from a fixed table.
 pub struct FakeCommd {
+    /// Where it listens (the bound port when asked for port 0).
     pub addr: SocketAddr,
     /// The selection per module, as last set.
     pub selected: std::sync::Arc<Mutex<Vec<Option<u8>>>>,
+    /// When false, connect requests go unanswered, as with an older commd.
+    pub knows_connect: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeCommd {
@@ -360,6 +555,8 @@ impl FakeCommd {
         let addr = socket.local_addr()?;
         let selected = std::sync::Arc::new(Mutex::new(vec![None; modules]));
         let state = selected.clone();
+        let knows_connect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let knows = knows_connect.clone();
         tokio::spawn(async move {
             let mut network = Box::new(CtrlNetwork::new(BinaryPacketCoder::new()));
             let mut assembled = Box::new(FrameSegment::<MTU, SEGMENTS>::new());
@@ -376,6 +573,10 @@ impl FakeCommd {
                 if bytes.len() < 12 {
                     continue;
                 }
+                let is_connect = Reader(&bytes[12..]).variant().is_ok_and(|(name, _)| name == "ConnectRequest");
+                if is_connect && !knows.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 let reply = Self::answer(&state, &filters, sub_ghz, &bytes[12..]);
                 let mut message = bytes[..12].to_vec();
                 message.extend_from_slice(&reply);
@@ -386,7 +587,7 @@ impl FakeCommd {
                 }
             }
         });
-        Ok(Self { addr, selected })
+        Ok(Self { addr, selected, knows_connect })
     }
 
     fn answer(state: &Mutex<Vec<Option<u8>>>, filters: &[Filter], sub_ghz: (u32, u32), payload: &[u8]) -> Vec<u8> {
@@ -425,12 +626,60 @@ impl FakeCommd {
                     uint(&mut reply, u64::from(max));
                 }
             }
+            Ok((name, true)) if name == "GetDefaultRadioConfigRequest" => {
+                let module = reader.array().and_then(|_| reader.uint()).ok().map(|module| module as usize);
+                match module.filter(|module| *module < selected.len()) {
+                    Some(module) => {
+                        variant(&mut reply, "GetDefaultRadioConfigResponse");
+                        array(&mut reply, 2);
+                        uint(&mut reply, module as u64);
+                        array(&mut reply, 4);
+                        // The fake is a Kaonic 1X: 433.92 MHz, channel 0.
+                        uint(&mut reply, 433_920_000);
+                        uint(&mut reply, 200_000);
+                        uint(&mut reply, 0);
+                        string(&mut reply, "Narrow");
+                    }
+                    None => string(&mut reply, "Error"),
+                }
+            }
+            Ok((name, true)) if name == "GetRadioLimitsRequest" => {
+                let module = reader.array().and_then(|_| reader.uint()).ok().map(|module| module as usize);
+                match module.filter(|module| *module < selected.len()) {
+                    Some(module) => {
+                        // Lower than the hub's own table, so a test sees whose limits apply.
+                        variant(&mut reply, "GetRadioLimitsResponse");
+                        array(&mut reply, 4);
+                        uint(&mut reply, module as u64);
+                        for table in [&[22, 22, 22, 22, 20, 18, 16][..], &[17, 17, 17, 16, 16], &[15; 6]] {
+                            array(&mut reply, table.len());
+                            for &power in table {
+                                uint(&mut reply, power);
+                            }
+                        }
+                    }
+                    None => string(&mut reply, "Error"),
+                }
+            }
             Ok((name, true)) if name == "SetFilterRequest" => {
                 let request = reader.array().and_then(|_| Ok((reader.uint()? as usize, reader.option_u8()?)));
                 match request {
                     Ok((module, filter)) if module < selected.len() && filter.is_none_or(|index| usize::from(index) < filters.len()) => {
                         selected[module] = filter;
                         string(&mut reply, "SetFilterResponse");
+                    }
+                    _ => string(&mut reply, "Error"),
+                }
+            }
+            Ok((name, true)) if name == "ConnectRequest" => {
+                let request = reader.array().and_then(|_| Ok((reader.str()?, reader.uint()?, reader.byte()?)));
+                match request {
+                    // Only accept a connect with events off.
+                    Ok((_, mtu, 0xc2)) => {
+                        variant(&mut reply, "ConnectResponse");
+                        array(&mut reply, 2);
+                        string(&mut reply, "fake-commd/1");
+                        uint(&mut reply, mtu.clamp(MTU as u64, DATAGRAM as u64));
                     }
                     _ => string(&mut reply, "Error"),
                 }
@@ -522,7 +771,7 @@ mod tests {
             Filter { label: "868 MHz".into(), min_khz: 862_000, max_khz: 876_000 },
         ];
         let fake = FakeCommd::spawn("127.0.0.1:0".parse().unwrap(), 2, table.clone(), (863_000, 928_000)).await.unwrap();
-        let commd = Commd::new(fake.addr);
+        let commd = Commd::new(fake.addr, "kaonic-hub/test");
         let filters = commd.filters(1).await.unwrap();
         assert_eq!(filters, Filters { filters: table, selected: None, active: Some(0), sub_ghz: Some((863_000, 928_000)), band_24: Some((2_400_000, 2_483_500)) });
         commd.set_filter(1, Some(1)).await.unwrap();
@@ -531,13 +780,87 @@ mod tests {
         assert!(matches!(commd.filters(5).await, Err(Error::Refused)));
         commd.set_filter(1, None).await.unwrap();
         assert_eq!(fake.selected.lock().unwrap()[1], None);
+        assert_eq!(commd.default_config(0).await.unwrap(), DefaultConfig { freq_hz: 433_920_000, spacing_hz: 200_000, channel: 0 });
+        assert!(matches!(commd.default_config(5).await, Err(Error::Refused)));
+        let limits = commd.radio_limits(1).await.unwrap();
+        assert_eq!(limits, crate::radio_config::TxPowerLimits { ofdm: [22, 22, 22, 22, 20, 18, 16], qpsk: [17, 17, 17, 16, 16], fsk: [15; 6] });
+        assert!(matches!(commd.radio_limits(5).await, Err(Error::Refused)));
 
         // Nobody there: unreachable, and not asked again for a while.
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let nobody = Commd::new(silent.local_addr().unwrap());
+        let nobody = Commd::new(silent.local_addr().unwrap(), "kaonic-hub/test");
         let started = Instant::now();
         assert!(matches!(nobody.filters(0).await, Err(Error::Unreachable)));
         assert!(matches!(nobody.filters(0).await, Err(Error::Unreachable)));
         assert!(started.elapsed() < Duration::from_millis(600));
+
+        // An older commd is still usable.
+        fake.knows_connect.store(false, std::sync::atomic::Ordering::Relaxed);
+        let unconnected = Commd::new(fake.addr, "kaonic-hub/test");
+        assert_eq!(unconnected.filters(1).await.unwrap().filters.len(), 2);
+
+        // An older commd that ignores the default request does not silence the rest.
+        let older = Commd::new(silent.local_addr().unwrap(), "kaonic-hub/test");
+        assert!(matches!(older.default_config(0).await, Err(Error::Unreachable)));
+        assert!(older.quiet_until.lock().unwrap().is_none());
+    }
+
+    /// kaonic-ctrl pins the connect messages to these bytes.
+    #[test]
+    fn the_connect_messages_are_encoded_as_commd_expects() {
+        let mut connect = Vec::new();
+        variant(&mut connect, "ConnectRequest");
+        array(&mut connect, 3);
+        string(&mut connect, "hub/1");
+        uint(&mut connect, 4096);
+        connect.push(0xc2);
+        let mut expected = vec![0x81, 0xae];
+        expected.extend_from_slice(b"ConnectRequest");
+        expected.extend_from_slice(&[0x93, 0xa5]);
+        expected.extend_from_slice(b"hub/1");
+        expected.extend_from_slice(&[0xcd, 0x10, 0x00, 0xc2]);
+        assert_eq!(connect, expected);
+    }
+
+    /// kaonic-ctrl pins the limits messages to these bytes.
+    #[test]
+    fn the_limits_messages_are_encoded_as_commd_expects() {
+        let mut get = Vec::new();
+        variant(&mut get, "GetRadioLimitsRequest");
+        array(&mut get, 1);
+        uint(&mut get, 1);
+        let mut expected = vec![0x81, 0xb5];
+        expected.extend_from_slice(b"GetRadioLimitsRequest");
+        expected.extend_from_slice(&[0x91, 0x01]);
+        assert_eq!(get, expected);
+
+        let mut reply = vec![0x81, 0xb6];
+        reply.extend_from_slice(b"GetRadioLimitsResponse");
+        reply.extend_from_slice(&[0x94, 0x00, 0x97, 25, 25, 25, 25, 23, 21, 19]);
+        reply.extend_from_slice(&[0x95, 20, 20, 20, 20, 20, 0x96, 20, 20, 20, 20, 20, 20]);
+        let mut reader = Reader(&reply);
+        assert_eq!(reader.variant().unwrap(), ("GetRadioLimitsResponse".to_owned(), true));
+        assert_eq!(reader.array().unwrap(), 4);
+        reader.uint().unwrap();
+        assert_eq!(reader.powers::<7>().unwrap(), [25, 25, 25, 25, 23, 21, 19]);
+        assert_eq!(reader.powers::<5>().unwrap(), [20; 5]);
+        // A table of the wrong length is refused.
+        assert!(reader.powers::<5>().is_err());
+        // Above the register's range is refused, never taken as a limit.
+        assert!(Reader(&[32]).power().is_err());
+        assert_eq!(Reader(&[31]).power().unwrap(), 31);
+    }
+
+    /// kaonic-ctrl pins `GetDefaultRadioConfigRequest { module: 1 }` to these bytes.
+    #[test]
+    fn the_default_request_is_encoded_as_commd_expects() {
+        let mut get = Vec::new();
+        variant(&mut get, "GetDefaultRadioConfigRequest");
+        array(&mut get, 1);
+        uint(&mut get, 1);
+        let mut expected = vec![0x81, 0xbc];
+        expected.extend_from_slice(b"GetDefaultRadioConfigRequest");
+        expected.extend_from_slice(&[0x91, 0x01]);
+        assert_eq!(get, expected);
     }
 }

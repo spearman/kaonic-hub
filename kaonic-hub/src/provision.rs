@@ -36,9 +36,47 @@ use crate::identity::NodeIdentity;
 
 const MAGIC: &[u8; 4] = b"KPV1";
 const LINK_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long to wait for each answer, and how many times to ask.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-const ATTEMPTS: usize = 3;
+/// Each message is sent again when no answer comes: after 4 s, then 8 s, then 16 s at most,
+/// for up to `ANSWER_DEADLINE` in all.
+const ANSWER_FIRST: Duration = Duration::from_secs(4);
+const ANSWER_MAX: Duration = Duration::from_secs(16);
+const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+/// No send with less than this left before the deadline.
+const ANSWER_MIN: Duration = Duration::from_secs(3);
+/// After a radio failure (no link, the link failed, no answer) a fresh run starts after 3 s,
+/// then 6 s, then 20 s at most: at most `RUNS` runs, none starting after `RUNS_DEADLINE`.
+const RUNS: usize = 4;
+const RUN_FIRST: Duration = Duration::from_secs(3);
+const RUN_MAX: Duration = Duration::from_secs(20);
+const RUNS_DEADLINE: Duration = Duration::from_secs(120);
+/// The secure links keep away from a node for this long from the start of each run: longer than
+/// a run can take (link, then every message at its deadline).
+const HOLD_LINKS: Duration = Duration::from_secs(120);
+
+/// Why a run failed, and whether another run may do better.
+struct Failure {
+    message: String,
+    /// The radio lost the exchange; the node did not refuse.
+    radio: bool,
+}
+
+impl Failure {
+    fn radio(message: String) -> Self {
+        Self { message, radio: true }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { message, radio: false }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -86,6 +124,17 @@ impl Message {
             }
         }
         out
+    }
+
+    /// The step this message is, as the traffic analyser names it.
+    pub fn step(&self) -> &'static str {
+        match self {
+            Message::Request { .. } => "Provisioning: admin certificate",
+            Message::Csr { .. } => "Provisioning: certificate request",
+            Message::Provision { .. } => "Provisioning: certificate and allowlist",
+            Message::Result { status: Status::Ok, .. } => "Provisioning: done",
+            Message::Result { .. } => "Provisioning: refused",
+        }
     }
 
     pub fn decode(data: &[u8]) -> Option<Self> {
@@ -240,11 +289,15 @@ pub fn serve(app: App) {
             let Some(message) = Message::decode(&incoming.data) else {
                 continue;
             };
+            mesh.traffic().tag_link(&incoming.link, kaonic_mesh::traffic::LinkPurpose::Provisioning, None);
+            mesh.traffic().note_received(&incoming.link, incoming.data.len(), message.step());
             let answer = answer(&app, &incoming.link, message, &mut offered).await;
-            if let Some(answer) = answer
-                && let Err(error) = mesh.reply(&incoming.link, &answer.encode()).await
-            {
-                log::warn!("provision: cannot answer: {error}");
+            if let Some(answer) = answer {
+                let encoded = answer.encode();
+                mesh.traffic().note_sent(&incoming.link, encoded.len(), answer.step());
+                if let Err(error) = mesh.reply(&incoming.link, &encoded).await {
+                    log::warn!("provision: cannot answer: {error}");
+                }
             }
         }
     });
@@ -427,22 +480,48 @@ pub fn start(app: &App, id: String) {
     app.provisioning.set(&id, true, "Opening a link");
     let app = app.clone();
     tokio::spawn(async move {
-        let outcome = provision(&app, &id).await;
-        match outcome {
+        let mut outcome = Ok(());
+        let started = tokio::time::Instant::now();
+        let mut backoff = kaonic_mesh::backoff::Backoff::new(RUN_FIRST, RUN_MAX);
+        for run in 1..=RUNS {
+            // The secure links keep away from the node for the whole run: they would share our
+            // link (renewed each run, so a late run is covered too).
+            if let Some(links) = app.links.get() {
+                links.hold(&id, HOLD_LINKS).await;
+            }
+            outcome = provision(&app, &id).await;
+            match &outcome {
+                Err(failure) if failure.radio && run < RUNS && started.elapsed() < RUNS_DEADLINE => {
+                    crate::eventlog::record("provision", format_args!("{id}: run {run} of {RUNS} failed: {} Trying again.", failure.message));
+                    app.provisioning.set(&id, true, format!("{} Trying again ({} of {RUNS}).", failure.message, run + 1));
+                    crate::api::publish_peer(&app, &id).await;
+                    tokio::time::sleep(backoff.next_wait()).await;
+                }
+                _ => break,
+            }
+        }
+        match outcome.map_err(|failure| failure.message) {
             Ok(()) => {
                 app.provisioning.clear(&id);
-                log::info!("provision: {id} joined");
+                if let Some(links) = app.links.get() {
+                    links.release(&id);
+                }
+                crate::eventlog::record("provision", format_args!("{id} joined"));
             }
             Err(why) => {
-                log::warn!("provision: {id}: {why}");
+                crate::eventlog::record("provision", format_args!("{id} failed: {why}"));
                 app.provisioning.set(&id, false, why);
+                if let Some(links) = app.links.get() {
+                    links.release(&id);
+                }
             }
         }
         crate::api::publish_peer(&app, &id).await;
     });
 }
 
-async fn provision(app: &App, id: &str) -> Result<(), String> {
+/// One run on a fresh link.
+async fn provision(app: &App, id: &str) -> Result<(), Failure> {
     let mesh = app.mesh.clone().ok_or("The radio is not running.")?;
     let trust = trust(app)
         .await
@@ -465,14 +544,14 @@ async fn provision(app: &App, id: &str) -> Result<(), String> {
         tokio::spawn(async move { crate::api::publish_peer(&app, &id).await });
     };
     let mut link = mesh
-        .open_link(id, LINK_TIMEOUT)
+        .open_link(id, kaonic_mesh::traffic::LinkPurpose::Provisioning, LINK_TIMEOUT)
         .await
-        .map_err(|error| format!("No link to the device: {error}."))?;
+        .map_err(|error| Failure::radio(format!("No link to the device: {error}.")))?;
     step("Asking for its certificate request");
     let request = Message::Request {
         root: trust.root().der().to_vec(),
     };
-    let answer = exchange(&mut link, &request, |answer| {
+    let answer = exchange(&mesh, &mut link, &request, |answer| {
         matches!(answer, Message::Csr { .. } | Message::Result { .. })
     })
     .await;
@@ -480,12 +559,12 @@ async fn provision(app: &App, id: &str) -> Result<(), String> {
         Ok(Message::Csr { csr }) => csr,
         Ok(Message::Result { message, .. }) => {
             link.close().await;
-            return Err(message);
+            return Err(message.into());
         }
         Ok(_) => unreachable!("exchange returns only accepted answers"),
         Err(why) => {
             link.close().await;
-            return Err(why);
+            return Err(Failure::radio(why));
         }
     };
     let request = CertRequest::from_der(&csr)
@@ -518,16 +597,16 @@ async fn provision(app: &App, id: &str) -> Result<(), String> {
         group_key: crate::group_key::admin_key(app).await.map(|key| crate::group_key::encode(&key)),
     };
     // A late CSR from a repeated REQUEST is not the answer.
-    let result = exchange(&mut link, &provision, |answer| {
+    let result = exchange(&mesh, &mut link, &provision, |answer| {
         matches!(answer, Message::Result { .. })
     })
     .await;
     link.close().await;
-    match result? {
+    match result.map_err(Failure::radio)? {
         Message::Result {
             status: Status::Ok, ..
         } => {}
-        Message::Result { message, .. } => return Err(message),
+        Message::Result { message, .. } => return Err(message.into()),
         _ => unreachable!("exchange returns only accepted answers"),
     }
     // Only once the node has it: the admin's allowlist now lists it.
@@ -547,20 +626,30 @@ async fn provision(app: &App, id: &str) -> Result<(), String> {
 
 /// Sends `message` and waits for an answer `accept` takes, sending again when none comes.
 async fn exchange(
+    mesh: &kaonic_mesh::Mesh,
     link: &mut kaonic_mesh::OutLink,
     message: &Message,
     accept: impl Fn(&Message) -> bool,
 ) -> Result<Message, String> {
     let encoded = message.encode();
-    for _ in 0..ATTEMPTS {
+    let give_up = tokio::time::Instant::now() + ANSWER_DEADLINE;
+    let mut backoff = kaonic_mesh::backoff::Backoff::new(ANSWER_FIRST, ANSWER_MAX);
+    // A send with too little time left for its answer is not worth the airtime.
+    while give_up.saturating_duration_since(tokio::time::Instant::now()) >= ANSWER_MIN {
+        mesh.traffic().note_sent(link.id(), encoded.len(), message.step());
         link.send(&encoded).await;
-        let deadline = tokio::time::Instant::now() + ANSWER_TIMEOUT;
+        let deadline = (tokio::time::Instant::now() + backoff.next_wait()).min(give_up);
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match link.recv(left).await {
                 Ok(data) => match Message::decode(&data) {
-                    Some(answer) if accept(&answer) => return Ok(answer),
-                    _ => {}
+                    Some(answer) => {
+                        mesh.traffic().note_received(link.id(), data.len(), answer.step());
+                        if accept(&answer) {
+                            return Ok(answer);
+                        }
+                    }
+                    None => {}
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
                 Err(error) => return Err(format!("The link failed: {error}.")),

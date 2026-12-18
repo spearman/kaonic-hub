@@ -1,0 +1,11 @@
+[package]
+name = "kaonic-adapt"
+version = "0.1.0"
+description = "Adaptive radio for kaonic-hub: settings and the controllers that adjust a band to its channel and neighbours."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }

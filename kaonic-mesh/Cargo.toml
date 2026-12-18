@@ -9,14 +9,16 @@ repository.workspace = true
 
 [dependencies]
 reticulum = { workspace = true }
-# kaonic-frame and kaonic-net come from kaonic-radio, pinned by Cargo.lock.
+kaonic-adapt = { path = "../kaonic-adapt" }
+# kaonic-fec, kaonic-frame and kaonic-net come from kaonic-radio, pinned by Cargo.lock.
+kaonic-fec = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 kaonic-frame = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 kaonic-handshake = { path = "../kaonic-handshake" }
 kaonic-mux = { path = "../kaonic-mux" }
 kaonic-trust = { path = "../kaonic-trust" }
 libc = { workspace = true }
 log = { workspace = true }
-# kaonic-net pins rand =0.8.5 for its LDPC padding; the same one here.
+# kaonic-net pins rand =0.8.5; the same one here.
 rand = { version = "=0.8.5", default-features = false, features = ["std", "std_rng", "getrandom"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
 
@@ -29,7 +31,7 @@ ed25519-dalek = { workspace = true }
 kaonic-pki = { path = "../kaonic-pki" }
 x25519-dalek = { workspace = true }
 
-# The board's CRC goes through the kernel's crypto API (AF_ALG); elsewhere the same CRC in software.
+# kaonic-net's board build on the board, its host build elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
 kaonic-net = { git = "https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git", branch = "main" }
 

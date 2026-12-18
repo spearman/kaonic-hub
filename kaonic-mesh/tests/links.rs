@@ -8,6 +8,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use kaonic_mesh::announce::NodeInfo;
 use kaonic_mesh::links::{AllowlistSink, Auth, Links};
+use kaonic_mesh::traffic::{Direction, LinkPurpose};
 use kaonic_mesh::{Mesh, MeshConfig};
 use kaonic_sim_air::{Air, MediumConfig};
 use kaonic_handshake::Credentials;
@@ -150,6 +151,9 @@ async fn the_admins_nodes_link_up_and_carry_traffic_and_a_foreign_node_is_refuse
         panic!("not every pair of the admin's nodes linked");
     }
 
+    // The analyser names the handshake both ways, on links labelled as secure links.
+    let named = |direction| admin_mesh.traffic().recent().iter().any(|frame| frame.direction == direction && frame.step == Some("Handshake: AUTH") && frame.purpose.is_some());
+    assert!(named(Direction::Tx) && named(Direction::Rx), "the admin's AUTH frames are named");
     // A mux packet from the admin reaches c through b. Links do not retransmit (the VPN's
     // TCP does), and this channel loses frames, so send until one arrives.
     let mut received = c_links.subscribe();
@@ -233,4 +237,108 @@ async fn an_allowlist_too_big_for_one_packet_reaches_a_linked_node() {
     }
     assert_eq!(*stored.lock().unwrap(), vec![2], "b did not get the list: {:?}", air.stats());
     assert!(b_links.established().contains(&admin.keys.identity().hash().to_hex()), "b stays linked");
+}
+
+/// A node waiting for an admin: no admin in its announce, no credentials.
+async fn waiting_node(air: &Air, name: &str, keys: &Keys) -> (Arc<Mesh>, Arc<Links>) {
+    let info = NodeInfo { codename: name.into(), version: "test".into(), is_admin: false, admin_id: None };
+    let config = MeshConfig { radio: format!("air://{}/{name}", air.local_addr()), announce_secs: 5, offline_secs: 60, settings: None, ..MeshConfig::default() };
+    let mesh = Mesh::start(PrivateIdentity::new(keys.x25519.clone(), keys.ed25519.clone()), info, config).await.expect("mesh starts");
+    let links = Links::start(mesh.clone(), None, Box::new(|_| {})).await;
+    (mesh, links)
+}
+
+#[tokio::test]
+async fn the_admin_opens_a_provisioning_link_to_a_waiting_node_directly_and_through_another() {
+    init_log();
+    let air = Air::start("127.0.0.1:0".parse().unwrap(), MediumConfig::default(), 21).await.unwrap();
+    // a reaches the admin only through b, which waits for an admin too.
+    air.block("admin", "a");
+    let admin = Admin::new(1);
+    let (admin_mesh, _admin_links) = node(&air, "admin", &admin.keys, admin.id(), admin.auth(&admin.keys, &[])).await;
+    let (a, b) = (Keys::new(5), Keys::new(6));
+    let (a_mesh, _a_links) = waiting_node(&air, "a", &a).await;
+    let (b_mesh, _b_links) = waiting_node(&air, "b", &b).await;
+    // Each waiting node answers a message on a link as the hub does, naming both for the analyser.
+    for mesh in [&a_mesh, &b_mesh] {
+        let mesh = mesh.clone();
+        let mut incoming = mesh.incoming().await;
+        tokio::spawn(async move {
+            while let Ok(event) = incoming.recv().await {
+                if let Some(message) = kaonic_mesh::link::message(&event) {
+                    mesh.traffic().tag_link(&message.link, LinkPurpose::Provisioning, None);
+                    mesh.traffic().note_received(&message.link, message.data.len(), "Test: ask");
+                    let answer = [7u8; 260];
+                    mesh.traffic().note_sent(&message.link, answer.len(), "Test: answer");
+                    let _ = mesh.reply(&message.link, &answer).await;
+                }
+            }
+        });
+    }
+    for (keys, mesh) in [(&b, &b_mesh), (&a, &a_mesh)] {
+        let id = hash(keys);
+        for _ in 0..300 {
+            if admin_mesh.destination_of(&id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut link = admin_mesh.open_link(&id, LinkPurpose::Provisioning, Duration::from_secs(30)).await.unwrap_or_else(|error| panic!("no link to {}: {error}", &id[..8]));
+        let ask = [1u8; 420];
+        let mut answered = false;
+        for _ in 0..3 {
+            admin_mesh.traffic().note_sent(link.id(), ask.len(), "Test: ask");
+            link.send(&ask).await;
+            if let Ok(answer) = link.recv(Duration::from_secs(5)).await {
+                admin_mesh.traffic().note_received(link.id(), answer.len(), "Test: answer");
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "{} answered", &id[..8]);
+        let id_of_link = *link.id();
+        link.close().await;
+        // Every step is named on both ends, and the node's frames from before it knew the
+        // link's purpose took it too.
+        let steps = |mesh: &Mesh, direction| -> Vec<(&'static str, Option<LinkPurpose>)> {
+            mesh.traffic().recent().iter().filter(|frame| frame.direction == direction && frame.packet.and_then(|packet| packet.link) == Some(id_of_link)).filter_map(|frame| frame.step.map(|step| (step, frame.purpose))).collect()
+        };
+        let has = |list: &[(&'static str, Option<LinkPurpose>)], step: &str| list.iter().any(|(each, purpose)| *each == step && *purpose == Some(LinkPurpose::Provisioning));
+        let (admin_out, admin_in) = (steps(&admin_mesh, Direction::Tx), steps(&admin_mesh, Direction::Rx));
+        let (node_out, node_in) = (steps(mesh, Direction::Tx), steps(mesh, Direction::Rx));
+        assert!(has(&admin_out, "Test: ask") && has(&admin_in, "Test: answer"), "admin: out {admin_out:?}, in {admin_in:?}");
+        assert!(has(&node_in, "Test: ask") && has(&node_out, "Test: answer"), "node: out {node_out:?}, in {node_in:?}");
+        if mesh.identity_hash() == hash(&b) {
+            // Direct: the setup frames are named on both ends.
+            assert!(has(&admin_in, "Link proof") && has(&node_out, "Link proof"), "admin in {admin_in:?}, node out {node_out:?}");
+            assert!(has(&node_in, "Link request"), "node in {node_in:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_goes_quiet_shows_its_link_lost_within_the_link_timeout() {
+    init_log();
+    let air = Air::start("127.0.0.1:0".parse().unwrap(), MediumConfig::default(), 31).await.unwrap();
+    let admin = Admin::new(1);
+    let b_keys = Keys::new(2);
+    let (_admin_mesh, admin_links) = node(&air, "admin", &admin.keys, admin.id(), admin.auth(&admin.keys, &[&b_keys])).await;
+    let (_b_mesh, _b_links) = node(&air, "b", &b_keys, admin.id(), admin.auth(&b_keys, &[&b_keys])).await;
+    let b = hash(&b_keys);
+    for _ in 0..600 {
+        if admin_links.established().contains(&b) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admin_links.established().contains(&b), "linked");
+    assert!(!admin_links.lost_links().contains_key(&b));
+    // b's radio goes off.
+    air.block("admin", "b");
+    let went = std::time::Instant::now();
+    while !admin_links.lost_links().contains_key(&b) && went.elapsed() < Duration::from_secs(40) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("link lost {:.1} s after b went quiet", went.elapsed().as_secs_f64());
+    assert!(admin_links.lost_links().contains_key(&b), "the lost link shows within 40 s");
 }

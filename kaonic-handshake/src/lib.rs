@@ -62,6 +62,10 @@ const FLAG_REPLY: u8 = 0x02;
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Our AUTH again, until the peer says it accepted us.
 pub const RESEND: Duration = Duration::from_secs(3);
+/// An unanswered AUTH is sent again after `RESEND` twice (one lost frame should cost little),
+/// then after twice as long each time, up to this.
+const AUTH_RESEND_MAX: Duration = Duration::from_secs(8);
+const AUTH_QUICK_RESENDS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -298,6 +302,9 @@ pub struct Handshake {
     expected: Option<IdentityHash>,
     started: Instant,
     last_sent: Option<Instant>,
+    /// The wait before AUTH goes again, and how many times it went again unanswered.
+    auth_wait: Duration,
+    auth_resends: u8,
     /// The peer, once we accepted it.
     accepted: Option<(Identity, Peer)>,
     /// The peer's AUTH that failed only because our allowlist may be older than its.
@@ -323,6 +330,8 @@ impl Handshake {
             expected,
             started: now,
             last_sent: None,
+            auth_wait: RESEND,
+            auth_resends: 0,
             accepted: None,
             pending: None,
             peer_accepted_us: false,
@@ -355,6 +364,9 @@ impl Handshake {
     }
 
     fn reply(&mut self, trust: &Trust, now: Instant) -> Event {
+        // The peer is answering: a resend, if needed, starts from the short wait again.
+        self.auth_wait = RESEND;
+        self.auth_resends = 0;
         self.auth_flagged(trust, now, FLAG_REPLY)
     }
 
@@ -521,7 +533,15 @@ impl Handshake {
             events.extend(self.close(Reason::Timeout));
             return events;
         }
-        if self.last_sent.is_none_or(|sent| now.duration_since(sent) >= RESEND) {
+        if let Some(sent) = self.last_sent
+            && now.duration_since(sent) >= self.auth_wait
+        {
+            self.auth_resends = self.auth_resends.saturating_add(1);
+            if self.auth_resends >= AUTH_QUICK_RESENDS {
+                self.auth_wait = (self.auth_wait * 2).min(AUTH_RESEND_MAX);
+            }
+            events.push(self.auth(trust, now));
+        } else if self.last_sent.is_none() {
             events.push(self.auth(trust, now));
         }
         events

@@ -8,9 +8,14 @@ use std::process::{Child, Command, Stdio};
 use tokio::io::unix::AsyncFd;
 
 pub struct Pty {
+    // Dropped, and so closed, before the shell is reaped: a shell with unread output cannot
+    // finish exiting while the terminal is open.
     master: AsyncFd<OwnedFd>,
-    child: Child,
+    _shell: Shell,
 }
+
+/// The shell's process, ended and reaped when dropped.
+struct Shell(Child);
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -59,7 +64,7 @@ impl Pty {
         let child = command.spawn()?;
         // SAFETY: the descriptor is owned by the AsyncFd from here on and closed only with it.
         let master = unsafe { AsyncFd::register(master) }.map_err(io::Error::from)?;
-        Ok(Self { master, child })
+        Ok(Self { master, _shell: Shell(child) })
     }
 
     /// Some output, or an error once the shell is gone (EIO on Linux).
@@ -94,15 +99,15 @@ impl Pty {
     }
 }
 
-impl Drop for Pty {
+impl Drop for Shell {
     fn drop(&mut self) {
         // The shell's whole session goes with it.
         // SAFETY: signalling our own child's process group.
         unsafe {
-            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGHUP);
+            libc::kill(-(self.0.id() as libc::pid_t), libc::SIGHUP);
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 

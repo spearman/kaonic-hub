@@ -1,7 +1,7 @@
 //! The running VPN. Packets from the TUN device go to the peer that owns the destination,
 //! or to every peer for broadcast and multicast. Packets from a peer go into the TUN device
 //! only if their source belongs to that peer. LAN multicast and broadcast are forwarded by
-//! rule ([`crate::forward`]).
+//! rule.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -18,8 +18,8 @@ use crate::capture::Verdict;
 use crate::forward::{self, Emit, Forward};
 use crate::table::{Hello, RemoteRoute, Table, Update, tunnel_address};
 use crate::tun::{self, Tun};
-use crate::share::{self, GatewaySettings, LanNet, Plan, PlanInput, ShareSettings, UplinkRoutes, UplinkSettings};
-use crate::{firewall, flood, kernel};
+use crate::share::{self, Exposed, Facts, GatewaySettings, LanNet, Managed, NetworkCheck, NetworkConflict, Plan, PlanInput, ShareSettings, Skipped, UplinkRoutes, UplinkSettings};
+use crate::{firewall, flood, kernel, probe};
 
 /// Mux streams.
 const STREAM_IP: u8 = 1;
@@ -28,6 +28,12 @@ const STREAM_CONTROL: u8 = 2;
 const HELLO_EVERY: Duration = Duration::from_secs(30);
 /// A gateway not heard from for this long is dropped.
 const GATEWAY_STALE: Duration = Duration::from_secs(100);
+/// A client network whose route goes away is kept this long, so a moment without it (networkd
+/// reconfiguring the interface) does not stop DHCP or move the node's subnet.
+const LAN_HOLD: Duration = Duration::from_secs(20);
+/// A custom client network no longer wanted is not taken for a client network this long,
+/// while its address winds down.
+const SERVED_HOLD: Duration = Duration::from_secs(15 * 60);
 /// Max packets read from the TUN device per flush, so they can share link packets.
 const BATCH: usize = 64;
 /// Size of the packet log for the API.
@@ -50,6 +56,8 @@ pub struct VpnConfig {
     pub limits: VpnLimits,
     /// Client networks, gateway and uplink settings (can change while running).
     pub share: ShareSettings,
+    /// Network-wide sharing laid over `share` (can change while running).
+    pub managed: Option<Managed>,
     /// Multicast and broadcast forwarding rules (can change while running).
     pub forward: Vec<forward::Rule>,
 }
@@ -69,7 +77,7 @@ pub struct VpnLimits {
     /// Management ports blocked on the tunnel.
     pub protected_tcp: Vec<u16>,
     pub protected_udp: Vec<u16>,
-    /// Retransmit lost packets between hubs ([`crate::reliable`]). All nodes must agree.
+    /// Retransmit lost packets between hubs. All nodes must agree.
     pub arq: bool,
 }
 
@@ -151,6 +159,8 @@ pub struct GatewayStatus {
     pub settings: GatewaySettings,
     pub active: bool,
     pub egress: Option<String>,
+    /// Destinations offered to peers now; 0.0.0.0/0 only while internet works.
+    pub announced: Vec<Cidr>,
     pub available_interfaces: Vec<String>,
     pub detail: Option<String>,
 }
@@ -159,9 +169,32 @@ pub struct GatewayStatus {
 pub struct UplinkStatus {
     pub settings: UplinkSettings,
     pub active: bool,
+    /// The gateway taking the default route, else the first one in use.
     pub peer: Option<String>,
+    /// Every destination sent to a gateway.
     pub routes: Vec<Cidr>,
+    /// Gateways in use, with their destinations.
+    pub uplinks: Vec<UplinkRoutes>,
+    /// Destinations skipped because they clash with this node's networks.
+    pub conflicts: Vec<Skipped>,
     pub detail: Option<String>,
+}
+
+/// The node's own internet: its upstream interface and probe state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternetStatus {
+    /// The interface holding the default route outside the tunnel.
+    pub upstream: Option<String>,
+    /// Counted as working: probed, or trusted (`trust_default_route`).
+    pub working: bool,
+    /// Trusted without probing.
+    pub trusted: bool,
+    pub state: probe::State,
+    pub detail: Option<String>,
+    /// Unix seconds of the last probe.
+    pub last_probe_ts: Option<i64>,
+    /// The node uses it rather than a default route from the mesh.
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,24 +210,59 @@ pub struct Status {
     pub peers: Vec<PeerStatus>,
     pub last_error: Option<String>,
     pub share: ShareSettings,
+    /// Network-wide sharing laid over `share`, if any.
+    pub managed: Option<Managed>,
     /// Our client networks and their mapped prefixes.
     pub lans: Vec<LanNet>,
+    /// Why the custom client network cannot be routed, if so.
+    pub lan_conflict: Option<NetworkConflict>,
+    /// The custom client network is set but not served: client networks or their routes are
+    /// off, or its interface has no network yet.
+    pub lan_unserved: bool,
+    /// Why the last sharing plan could not be applied in full (it is tried again), if so.
+    pub share_error: Option<String>,
     pub gateway: GatewayStatus,
     pub uplink: UplinkStatus,
+    pub internet: InternetStatus,
     /// Peers offering to be a gateway, with their destinations.
     pub gateways: Vec<(String, Vec<Cidr>)>,
+    /// Upstream networks of this node and where the mesh reaches them.
+    pub exposed: Vec<Exposed>,
+    /// What the client networks are told by DHCP, if served.
+    pub client_dhcp: Option<share::Dhcp>,
 }
 
 /// Sharing state: settings, detected networks, and what is active.
 struct Share {
     settings: ShareSettings,
+    /// Network-wide sharing laid over `settings` ([`share::managed`]).
+    managed: Option<Managed>,
     lans: Vec<LanNet>,
     /// Mapping attempts per client subnet (bumped on a clash with another node).
     attempts: HashMap<Cidr, u32>,
+    /// Custom client networks served, with when last wanted.
+    served: HashMap<Cidr, Instant>,
+    /// Why the custom client network cannot be routed, if so.
+    conflict: Option<NetworkConflict>,
+    /// The custom client network is set but not served.
+    unserved: bool,
+    /// Why the last plan failed to apply, until one applies.
+    error: Option<String>,
+    /// Client subnets per interface, with when their connected route was last seen.
+    seen: HashMap<(String, Cidr), Instant>,
+    /// Upstream networks and where the mesh reaches them.
+    exposed: Vec<Exposed>,
+    /// Mapping attempts per upstream network.
+    expose_attempts: HashMap<Cidr, u32>,
+    /// Upstream networks per interface, with when their connected route was last seen.
+    expose_seen: HashMap<(String, Cidr), Instant>,
     /// Gateways heard, with their destinations and when.
     gateways: HashMap<String, (Vec<Cidr>, Instant)>,
     gateway: GatewayStatus,
     uplink: UplinkStatus,
+    internet: InternetStatus,
+    /// Probe results of the upstream, while it needs probing (the probe thread fills it).
+    health: Option<probe::Health>,
     /// The last plan sent to the network thread.
     planned: Plan,
 }
@@ -237,9 +305,13 @@ pub struct Vpn {
     /// Forwarding rules and counters. Taken only after `state` is released, except in the
     /// flood checks, which take `state` then this.
     forward: Mutex<Forward>,
-    /// Datagrams for the LAN sockets (`crate::lan`).
+    /// Datagrams for the LAN sockets.
     emits: mpsc::Sender<Emit>,
     forward_changed: Notify,
+    /// The upstream's internet came or went: re-plan and tell peers at once.
+    internet_changed: Notify,
+    /// Where sharing state is kept across restarts of the hub; None in tests.
+    state_dir: Option<std::path::PathBuf>,
 }
 
 /// Test handles for a VPN started with [`Vpn::start_detached`].
@@ -331,17 +403,41 @@ impl Vpn {
         };
         let routes = Arc::new(Latest::new());
         let net = Arc::new(Latest::new());
+        // What a hub that ran before set up: its slots, and the addresses it added (not taken
+        // for client networks while they are removed).
+        let state_dir = system.then(|| std::path::PathBuf::from(share::STATE_DIR));
+        let (attempts, expose_attempts) = state_dir.as_ref().map(|dir| share::load_slots(&dir.join(share::SLOTS_FILE))).unwrap_or_default();
+        let served: HashMap<Cidr, Instant> = state_dir
+            .as_ref()
+            .map(|dir| share::load_addresses(&dir.join(share::ADDRESSES_FILE)))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, address, length)| Cidr::new(address, length))
+            .filter(|network| !config.share.mapping_pool.overlaps(network))
+            .map(|network| (network, Instant::now()))
+            .collect();
         let share = Share {
             settings: config.share.clone(),
+            managed: config.managed.clone(),
             lans: Vec::new(),
-            attempts: HashMap::new(),
+            attempts,
+            served,
+            conflict: None,
+            unserved: false,
+            error: None,
+            seen: HashMap::new(),
+            exposed: Vec::new(),
+            expose_attempts,
+            expose_seen: HashMap::new(),
             gateways: HashMap::new(),
-            gateway: GatewayStatus { settings: config.share.gateway.clone(), active: false, egress: None, available_interfaces: Vec::new(), detail: None },
-            uplink: UplinkStatus { settings: config.share.uplink.clone(), active: false, peer: None, routes: Vec::new(), detail: None },
+            gateway: GatewayStatus { settings: config.share.gateway.clone(), active: false, egress: None, announced: Vec::new(), available_interfaces: Vec::new(), detail: None },
+            uplink: UplinkStatus { settings: config.share.uplink.clone(), active: false, peer: None, routes: Vec::new(), uplinks: Vec::new(), conflicts: Vec::new(), detail: None },
+            internet: InternetStatus { upstream: None, working: false, trusted: false, state: probe::State::Unknown, detail: None, last_probe_ts: None, own: false },
+            health: None,
             planned: Plan::default(),
         };
         let (reliable, received) = crate::reliable::Reliable::start(links.clone(), config.limits.arq);
-        let forward = Forward::new(me, config.network, usize::from(config.mtu()), config.forward.clone(), config.share.lan_interfaces.clone());
+        let forward = Forward::new(me, config.network, usize::from(config.mtu()), config.forward.clone(), config.share.client_interfaces());
         let (emits, emitted) = mpsc::channel(EMIT_QUEUE);
         let vpn = Arc::new(Self {
             links,
@@ -358,6 +454,8 @@ impl Vpn {
             forward: Mutex::new(forward),
             emits,
             forward_changed: Notify::new(),
+            internet_changed: Notify::new(),
+            state_dir,
         });
         if system {
             let worker = Arc::downgrade(&vpn);
@@ -365,7 +463,10 @@ impl Vpn {
             std::thread::Builder::new().name("vpn-routes".into()).spawn(move || route_worker(interface, routes, worker))?;
             let worker = Arc::downgrade(&vpn);
             let interface = vpn.config.interface.clone();
-            std::thread::Builder::new().name("vpn-net".into()).spawn(move || net_worker(interface, net, worker))?;
+            let addresses = vpn.state_dir.as_ref().map(|dir| dir.join(share::ADDRESSES_FILE));
+            std::thread::Builder::new().name("vpn-net".into()).spawn(move || net_worker(interface, net, worker, addresses))?;
+            let worker = Arc::downgrade(&vpn);
+            std::thread::Builder::new().name("vpn-probe".into()).spawn(move || probe_worker(worker))?;
         }
         vpn.refresh_share();
 
@@ -467,8 +568,14 @@ impl Vpn {
             }
             established.to_vec()
         } else {
-            match state.table.route(summary.dst) {
-                Some(peer) if established.iter().any(|up| up == peer) => vec![peer.to_owned()],
+            match state.table.route(summary.dst).map(str::to_owned) {
+                // Forwarded from a peer back into the mesh: never.
+                Some(peer) if state.table.peer_source(summary.src) => {
+                    state.drop_one(None);
+                    self.capture.record(Direction::Tx, Some(&peer), false, packet, Verdict::Dropped, Some("would_loop"));
+                    return Err("would_loop");
+                }
+                Some(peer) if established.contains(&peer) => vec![peer],
                 _ => Vec::new(),
             }
         };
@@ -487,7 +594,7 @@ impl Vpn {
         Ok(())
     }
 
-    /// A multicast or broadcast datagram from a client network (`crate::lan`). Flooded to
+    /// A multicast or broadcast datagram from a client network. Flooded to
     /// peers if a rule carries it.
     pub async fn lan_datagram(&self, interface: &str, src: SocketAddrV4, dst: Ipv4Addr, port: u16, payload: &[u8]) {
         let Some(outgoing) = self.forward.lock().expect("vpn forward lock").from_lan(interface, src, dst, port, payload, Instant::now()) else { return };
@@ -661,18 +768,24 @@ impl Vpn {
                         if established.contains(&peer) {
                             vec![peer]
                         } else {
+                            // Its gateway offer goes with it: re-plan now, not at the next tick.
                             self.forget_closed(&established);
-                            Vec::new()
+                            if self.refresh_share() { established } else { Vec::new() }
                         }
                     }
                     // A missed close would leave its peer's routes: check every peer.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let established = self.links.established();
                         self.forget_closed(&established);
+                        self.refresh_share();
                         established
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                _ = self.internet_changed.notified() => {
+                    self.refresh_share();
+                    self.links.established()
+                }
                 _ = every.tick() => {
                     // Kernel routes may have changed, which changes what peers may advertise.
                     let changed = self.state.lock().expect("vpn lock").table.set_system_routes(kernel::routes(&self.config.interface));
@@ -708,7 +821,7 @@ impl Vpn {
         let hello = self.state.lock().expect("vpn lock").table.hello().encode();
         let gateway = {
             let share = self.share.lock().expect("vpn share lock");
-            share::encode_gateway(if share.gateway.active { &share.gateway.settings.routes } else { &[] })
+            share::encode_gateway(&share.gateway.announced)
         };
         for peer in to {
             let mut queue: VecDeque<Message> = [
@@ -728,7 +841,7 @@ impl Vpn {
             let mut share = self.share.lock().expect("vpn share lock");
             share.gateway.settings = settings.gateway.clone();
             share.uplink.settings = settings.uplink.clone();
-            self.forward.lock().expect("vpn forward lock").set_lan_interfaces(settings.lan_interfaces.clone());
+            self.forward.lock().expect("vpn forward lock").set_lan_interfaces(settings.client_interfaces());
             share.settings = settings;
         }
         self.forward_changed.notify_one();
@@ -736,6 +849,29 @@ impl Vpn {
         self.send_hello(self.links.established()).await;
     }
 
+    /// Lays network-wide sharing over the node's own settings (None: its own settings alone),
+    /// and tells peers.
+    pub async fn set_managed(&self, managed: Option<Managed>) {
+        {
+            let mut share = self.share.lock().expect("vpn share lock");
+            if share.managed == managed {
+                return;
+            }
+            share.managed = managed;
+        }
+        self.refresh_share();
+        self.send_hello(self.links.established()).await;
+    }
+
+    /// What a custom client network must not collide with, on this node now.
+    pub fn network_check(&self) -> NetworkCheck {
+        let settings = self.share_settings();
+        let serving = settings.serving_interface().unwrap_or_default();
+        let others = share::other_networks(&kernel::all_routes(), &serving, &self.config.interface, &settings.mapping_pool);
+        NetworkCheck { tunnel: self.config.network, pool: settings.mapping_pool, expose_pool: settings.expose_pool, others }
+    }
+
+    /// The node's own settings, without network-wide sharing.
     pub fn share_settings(&self) -> ShareSettings {
         self.share.lock().expect("vpn share lock").settings.clone()
     }
@@ -746,105 +882,38 @@ impl Vpn {
         let routes = kernel::all_routes();
         let addresses = kernel::interface_addresses();
         let tun = self.config.interface.as_str();
-        let mut share = self.share.lock().expect("vpn share lock");
+        let now = Instant::now();
+        let mut share_guard = self.share.lock().expect("vpn share lock");
         let mut state = self.state.lock().expect("vpn lock");
-        let settings = share.settings.clone();
+        let share = &mut *share_guard;
+        let settings = match &share.managed {
+            Some(managed) => share::managed(&share.settings, managed, &self.identity),
+            None => share.settings.clone(),
+        };
+        share.gateway.settings = settings.gateway.clone();
+        share.uplink.settings = settings.uplink.clone();
+        let slots_before = (share.attempts.clone(), share.expose_attempts.clone());
 
-        // Client networks: connected routes on the client interfaces.
-        let mut lans: Vec<LanNet> = Vec::new();
-        if settings.share_lans {
-            // The node's own pool subnet is served by the hub's DHCP.
-            let routed = settings.route_lans && settings.push_routes;
-            for interface in &settings.lan_interfaces {
-                let mut own = false;
-                for route in routes.iter().filter(|route| &route.interface == interface && route.connected && route.prefix.prefix_len() > 0) {
-                    // Skip subnets the hub added itself.
-                    if routed && settings.mapping_pool.overlaps(&route.prefix) {
-                        continue;
-                    }
-                    let mapped = loop {
-                        let attempt = share.attempts.get(&route.prefix).copied().unwrap_or(0);
-                        if !(settings.map_lans || routed) || attempt >= share::MAX_ATTEMPTS {
-                            break route.prefix;
-                        }
-                        let mapped = share::mapped_subnet(&self.identity, &route.prefix, &settings.mapping_pool, attempt);
-                        // Clash with another node: the higher identity picks again.
-                        if state.table.advertisers_overlapping(&mapped).iter().any(|peer| peer.as_str() < self.identity.as_str()) {
-                            share.attempts.insert(route.prefix, attempt + 1);
-                            continue;
-                        }
-                        break mapped;
-                    };
-                    // The interface's first /24 is replaced by the node's own subnet.
-                    if routed && !own && mapped != route.prefix && mapped.prefix_len() == 24 {
-                        own = true;
-                        lans.push(LanNet { interface: interface.clone(), subnet: mapped, mapped, address: Some(mapped.host(1)), base: Some(route.prefix) });
-                        continue;
-                    }
-                    let mapped = if settings.map_lans { mapped } else { route.prefix };
-                    let address = addresses.iter().find(|(name, address)| name == interface && route.prefix.contains(*address)).map(|(_, address)| *address);
-                    lans.push(LanNet { interface: interface.clone(), subnet: route.prefix, mapped, address, base: None });
-                }
-            }
-        }
-        let local: Vec<Cidr> = lans.iter().map(|lan| lan.mapped).chain(settings.advertise.iter().copied()).collect();
+        // Client and upstream networks, and what the node advertises for them.
+        let held = held_lans(&mut share.seen, &client_networks(&routes, &settings.client_interfaces()), now);
+        let lans = self.client_lans(share, &state.table, &settings, &held, &addresses, now);
+        let exposed = self.exposed(share, &state.table, &settings, &routes, now);
+        let local: Vec<Cidr> = lans.iter().map(|lan| lan.mapped).chain(exposed.iter().filter_map(|exposed| exposed.mapped)).chain(settings.advertise.iter().copied()).collect();
         let hello_changed = state.table.set_local(local);
+        self.check_custom(share, &state.table, &settings, &routes, &lans);
 
-        // Gateway: share our uplink.
-        let available: Vec<String> = {
-            let mut names: Vec<String> = routes.iter().map(|route| route.interface.clone()).filter(|name| name != tun && name != "lo").collect();
-            names.sort();
-            names.dedup();
-            names
-        };
-        let egress = if settings.gateway.enabled {
-            settings.gateway.egress_interface.clone().or_else(|| routes.iter().find(|route| route.prefix.prefix_len() == 0 && route.interface != tun).map(|route| route.interface.clone()))
-        } else {
-            None
-        };
-        let gateway_was = share.gateway.active;
-        share.gateway.active = egress.is_some() && !settings.gateway.routes.is_empty();
-        share.gateway.detail = match (settings.gateway.enabled, &egress) {
-            (false, _) => None,
-            (true, None) => Some("This node has no uplink (no default route) to share.".to_owned()),
-            (true, Some(_)) if settings.gateway.routes.is_empty() => Some("No destinations to forward.".to_owned()),
-            (true, Some(egress)) => Some(format!("Forwarding for the mesh through {egress}.")),
-        };
-        share.gateway.egress = egress.clone().filter(|_| share.gateway.active);
-        share.gateway.available_interfaces = available;
-        state.table.set_gateway(if share.gateway.active { settings.gateway.routes.clone() } else { Vec::new() });
-
-        // Uplink: through a linked gateway peer.
-        let established = self.links.established();
-        share.gateways.retain(|_, (_, heard)| heard.elapsed() < GATEWAY_STALE);
-        let mut offered: Vec<&String> = share.gateways.keys().filter(|peer| established.contains(peer)).collect();
-        offered.sort();
-        let chosen = if settings.uplink.enabled {
-            match &settings.uplink.peer {
-                Some(peer) => offered.iter().find(|offer| *offer == &peer).map(|peer| (*peer).clone()),
-                None => offered.first().map(|peer| (*peer).clone()),
-            }
-        } else {
-            None
-        };
-        let uplink_routes: Vec<Cidr> = if settings.uplink.default_route { vec![Cidr::new(Ipv4Addr::UNSPECIFIED, 0).expect("valid prefix")] } else { settings.uplink.routes.clone() };
-        let uplink = chosen.as_ref().filter(|_| !uplink_routes.is_empty()).map(|peer| UplinkRoutes { peer: peer.clone(), default_route: settings.uplink.default_route, routes: uplink_routes.clone() });
-        share.uplink.active = uplink.is_some();
-        share.uplink.peer = uplink.as_ref().map(|uplink| uplink.peer.clone());
-        share.uplink.routes = uplink.as_ref().map(|uplink| uplink.routes.clone()).unwrap_or_default();
-        share.uplink.detail = match (settings.uplink.enabled, &uplink) {
-            (false, _) => None,
-            (true, Some(uplink)) => Some(format!("Through {}.", &uplink.peer[..8.min(uplink.peer.len())])),
-            (true, None) if uplink_routes.is_empty() => Some("No destinations to send to the gateway.".to_owned()),
-            (true, None) => Some(match &settings.uplink.peer {
-                Some(peer) => format!("{} is not offering to be a gateway (or is not linked).", &peer[..8.min(peer.len())]),
-                None => "No node is offering to be a gateway.".to_owned(),
-            }),
-        };
-        state.table.set_uplink(uplink.as_ref().map(|uplink| (uplink.peer.clone(), uplink.routes.clone())));
+        // Gateway and uplinks, from the upstream's health and the gateways heard.
+        let upstream = find_upstream(share, &settings, &routes, tun);
+        let roles = self.roles(share, &settings, &routes, &upstream);
+        let announced_changed = share.gateway.announced != roles.announced;
+        show_roles(share, &roles, available_interfaces(&routes, tun));
+        state.table.set_gateway(roles.announced.clone());
+        state.table.set_uplinks(roles.uplinks.iter().map(|uplink| (uplink.peer.clone(), uplink.routes.clone())).collect());
+        share.internet = internet_status(share.health.as_ref(), &upstream, roles.own_internet);
 
         // Clash counts of client subnets that are gone.
-        share.attempts.retain(|prefix, _| routes.iter().any(|route| route.prefix == *prefix && route.connected && settings.lan_interfaces.contains(&route.interface)));
+        share.attempts.retain(|prefix, _| held.iter().any(|(_, held)| held == prefix));
+        let slots = (share.attempts.clone(), share.expose_attempts.clone());
 
         let remote_sources: Vec<Cidr> = state.table.installed().into_iter().collect();
         let plan = share::plan(&PlanInput {
@@ -855,21 +924,136 @@ impl Vpn {
             settings: &settings,
             egress: share.gateway.egress.as_deref(),
             remote_sources: &remote_sources,
-            uplink,
+            uplinks: roles.uplinks,
+            exposed: &exposed,
+            client_egress: roles.client_egress.as_deref(),
+            upstream_internet: upstream.interface.is_some() && (upstream.trusted || share.health.as_ref().is_none_or(|health| health.state() != probe::State::Offline)),
         });
         let forward_lans: Vec<forward::Lan> = lans.iter().map(|lan| forward::Lan { interface: lan.interface.clone(), subnet: lan.subnet, mapped: lan.mapped }).collect();
         share.lans = lans;
+        share.exposed = exposed;
         // Re-apply if one of our addresses has gone missing.
         let missing = plan.addresses.iter().any(|(interface, wanted, _)| !addresses.iter().any(|(name, address)| name == interface && address == wanted));
         if plan != share.planned || missing {
             share.planned = plan.clone();
             self.net.set(plan);
         }
-        let changed = hello_changed || gateway_was != share.gateway.active;
+        // The packet path waits for `state`, so the file is written without it.
         drop(state);
-        drop(share);
+        if slots != slots_before
+            && let Some(dir) = &self.state_dir
+            && let Err(error) = share::save_slots(&dir.join(share::SLOTS_FILE), &slots)
+        {
+            log::warn!("vpn: cannot keep the client network slots: {error}");
+        }
+        drop(share_guard);
         self.forward.lock().expect("vpn forward lock").set_lans(forward_lans);
-        changed
+        hello_changed || announced_changed
+    }
+
+    /// Whether a node with a lower identity advertises a prefix overlapping `mapped`: of two
+    /// nodes that picked the same, the higher identity picks again.
+    fn outranked(&self, table: &Table, mapped: &Cidr) -> bool {
+        table.advertisers_overlapping(mapped).iter().any(|peer| peer.as_str() < self.identity.as_str())
+    }
+
+    /// Where the mesh reaches the client subnet `prefix`: its slot in the pool, moved on
+    /// while the node is outranked there. `prefix` itself if it is not mapped (`routed`: the
+    /// node serves its own pool subnet) or no slot is left.
+    fn map_lan(&self, attempts: &mut HashMap<Cidr, u32>, table: &Table, settings: &ShareSettings, prefix: Cidr, routed: bool) -> Cidr {
+        loop {
+            let attempt = attempts.get(&prefix).copied().unwrap_or(0);
+            if !(settings.map_lans || routed) || attempt >= share::MAX_ATTEMPTS {
+                return prefix;
+            }
+            let mapped = share::mapped_subnet(&self.identity, &prefix, &settings.mapping_pool, attempt);
+            if !self.outranked(table, &mapped) {
+                return mapped;
+            }
+            attempts.insert(prefix, attempt + 1);
+        }
+    }
+
+    /// The client networks to share, from the subnets `held` on the client interfaces. An
+    /// interface's first subnet is served as the custom network or the node's own pool
+    /// subnet (if set so) and kept for setup; the others are shared mapped or as they are.
+    fn client_lans(&self, share: &mut Share, table: &Table, settings: &ShareSettings, held: &[(String, Cidr)], addresses: &[(String, Ipv4Addr)], now: Instant) -> Vec<LanNet> {
+        let mut lans: Vec<LanNet> = Vec::new();
+        // The custom client network, and those served lately (their addresses wind down).
+        let custom = served_custom(settings);
+        if let Some((_, subnet)) = custom {
+            share.served.insert(subnet, now);
+        }
+        share.served.retain(|_, at| now.saturating_duration_since(*at) < SERVED_HOLD);
+        if !settings.share_lans {
+            return lans;
+        }
+        let serving = settings.serving_interface();
+        // The node's own pool subnet is served by the hub's DHCP.
+        let routed = settings.route_lans && settings.push_routes;
+        for interface in &settings.client_interfaces() {
+            let mut own = false;
+            let custom_here = custom.filter(|_| serving.as_ref() == Some(interface));
+            for prefix in held.iter().filter(|(name, _)| name == interface).map(|(_, prefix)| *prefix) {
+                // Skip subnets the hub added itself.
+                if ((routed || custom.is_some()) && settings.mapping_pool.overlaps(&prefix)) || share.served.contains_key(&prefix) {
+                    continue;
+                }
+                // The interface's first network is kept for setup next to the custom one.
+                if let Some((address, subnet)) = custom_here
+                    && !own
+                {
+                    own = true;
+                    lans.push(share::custom_lan(interface, address, subnet, Some(prefix)));
+                    continue;
+                }
+                let mapped = self.map_lan(&mut share.attempts, table, settings, prefix, routed);
+                // The interface's first /24 is replaced by the node's own subnet.
+                if routed && !own && mapped != prefix && mapped.prefix_len() == 24 {
+                    own = true;
+                    lans.push(LanNet { interface: interface.clone(), subnet: mapped, mapped, address: Some(mapped.host(1)), base: Some(prefix) });
+                    continue;
+                }
+                let mapped = if settings.map_lans { mapped } else { prefix };
+                let address = addresses.iter().find(|(name, address)| name == interface && prefix.contains(*address)).map(|(_, address)| *address);
+                lans.push(LanNet { interface: interface.clone(), subnet: prefix, mapped, address, base: None });
+            }
+        }
+        lans
+    }
+
+    /// The upstream networks made reachable from the mesh, each at its slot in the expose
+    /// pool. Held for a moment after they go away, like client networks.
+    fn exposed(&self, share: &mut Share, table: &Table, settings: &ShareSettings, routes: &[kernel::Route], now: Instant) -> Vec<Exposed> {
+        let tun = self.config.interface.as_str();
+        let interfaces: Vec<String> = settings.expose_interfaces().into_iter().map(|(name, _)| name).collect();
+        let held = held_lans(&mut share.expose_seen, &share::expose_candidates(routes, &interfaces), now);
+        let connected: Vec<(String, Cidr)> = routes.iter().filter(|route| route.connected && route.prefix.prefix_len() > 0 && route.interface != tun && route.interface != "lo").map(|route| (route.interface.clone(), route.prefix)).collect();
+        let input = share::ExposeInput { identity: &self.identity, settings, tunnel_network: self.config.network, networks: &held, connected: &connected };
+        let exposed = share::expose(&input, &mut share.expose_attempts, |mapped| self.outranked(table, mapped));
+        share.expose_attempts.retain(|network, _| held.iter().any(|(_, held)| held == network));
+        exposed
+    }
+
+    /// Notes whether the custom client network is served, and whether the mesh can route it.
+    fn check_custom(&self, share: &mut Share, table: &Table, settings: &ShareSettings, routes: &[kernel::Route], lans: &[LanNet]) {
+        let serving = settings.serving_interface();
+        share.unserved = settings.client_network.custom().is_some_and(|(address, _)| serving.is_some() && !lans.iter().any(|lan| Some(&lan.interface) == serving.as_ref() && lan.address == Some(address)));
+        share.conflict = match (served_custom(settings), &serving) {
+            (Some((_, subnet)), Some(serving)) => share::network_conflict(&subnet, &share::other_networks(routes, serving, &self.config.interface, &settings.mapping_pool), &table.advertisers_overlapping(&subnet)),
+            _ => None,
+        };
+    }
+
+    /// The node's gateway and uplinks, from its upstream and what linked gateways offer.
+    fn roles(&self, share: &mut Share, settings: &ShareSettings, routes: &[kernel::Route], upstream: &Upstream) -> share::Roles {
+        let connected = kernel::connected(routes, &self.config.interface);
+        let established = self.links.established();
+        share.gateways.retain(|_, (_, heard)| heard.elapsed() < GATEWAY_STALE);
+        let mut offers: Vec<(String, Vec<Cidr>)> = share.gateways.iter().filter(|(peer, _)| established.contains(peer)).map(|(peer, (routes, _))| (peer.clone(), routes.clone())).collect();
+        offers.sort();
+        let current = share.uplink.uplinks.iter().find(|uplink| uplink.default_route).map(|uplink| uplink.peer.clone());
+        share::derive(settings, &Facts { upstream: upstream.interface.as_deref(), internet: upstream.working, connected: &connected, offers: &offers, current: current.as_deref() })
     }
 
     /// Syncs kernel routes to the TUN device with the table.
@@ -919,14 +1103,30 @@ impl Vpn {
             peers,
             last_error: state.last_error.clone(),
             share: share.settings.clone(),
+            managed: share.managed.clone(),
             lans: share.lans.clone(),
+            lan_conflict: share.conflict,
+            lan_unserved: share.unserved,
+            share_error: share.error.clone(),
             gateway: share.gateway.clone(),
             uplink: share.uplink.clone(),
+            internet: {
+                // Probe results arrive between refreshes.
+                let mut internet = share.internet.clone();
+                if let Some(health) = &share.health {
+                    internet.state = health.state();
+                    internet.detail = health.detail().or(internet.detail);
+                    internet.last_probe_ts = health.last_ts;
+                }
+                internet
+            },
             gateways: {
                 let mut gateways: Vec<(String, Vec<Cidr>)> = share.gateways.iter().map(|(peer, (routes, _))| (peer.clone(), routes.clone())).collect();
                 gateways.sort();
                 gateways
             },
+            exposed: share.exposed.clone(),
+            client_dhcp: share.planned.dhcp.clone(),
         }
     }
 
@@ -936,14 +1136,155 @@ impl Vpn {
     }
 }
 
+/// The node's own way to the internet, as one refresh sees it.
+struct Upstream {
+    /// The interface holding the default route outside the tunnel.
+    interface: Option<String>,
+    /// Taken as working without probing.
+    trusted: bool,
+    working: bool,
+}
+
+/// The upstream and whether its internet counts as working. A new upstream starts its
+/// probing afresh.
+fn find_upstream(share: &mut Share, settings: &ShareSettings, routes: &[kernel::Route], tun: &str) -> Upstream {
+    let pinned_egress = settings.gateway.egress_interface.as_deref().filter(|_| settings.gateway.enabled);
+    let interface = kernel::upstream(routes, tun, pinned_egress);
+    let trusted = settings.gateway.trust_default_route;
+    match probed(interface.as_deref(), trusted) {
+        Some(interface) if share.health.as_ref().is_some_and(|health| health.interface == interface) => {}
+        Some(interface) => share.health = Some(probe::Health::new(interface)),
+        None => share.health = None,
+    }
+    let working = interface.is_some() && (trusted || share.health.as_ref().is_some_and(|health| health.healthy));
+    Upstream { interface, trusted, working }
+}
+
+/// The connected networks on the client interfaces.
+fn client_networks(routes: &[kernel::Route], client_interfaces: &[String]) -> Vec<(String, Cidr)> {
+    routes
+        .iter()
+        .filter(|route| route.connected && route.prefix.prefix_len() > 0 && client_interfaces.contains(&route.interface))
+        .map(|route| (route.interface.clone(), route.prefix))
+        .collect()
+}
+
+/// The custom client network, while the settings have it served.
+fn served_custom(settings: &ShareSettings) -> Option<(Ipv4Addr, Cidr)> {
+    settings.client_network.custom().filter(|_| settings.share_lans && settings.push_routes)
+}
+
+/// The interfaces a gateway could send through: every one with a route, but the tunnel.
+fn available_interfaces(routes: &[kernel::Route], tun: &str) -> Vec<String> {
+    let mut names: Vec<String> = routes.iter().map(|route| route.interface.clone()).filter(|name| name != tun && name != "lo").collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Shows `roles` in the gateway and uplink status.
+fn show_roles(share: &mut Share, roles: &share::Roles, available_interfaces: Vec<String>) {
+    share.gateway.announced = roles.announced.clone();
+    share.gateway.active = roles.egress.is_some() && !roles.announced.is_empty();
+    share.gateway.egress = roles.egress.clone();
+    share.gateway.detail = roles.gateway_detail.clone();
+    share.gateway.available_interfaces = available_interfaces;
+
+    share.uplink.active = !roles.uplinks.is_empty();
+    share.uplink.peer = roles.uplinks.iter().find(|uplink| uplink.default_route).or(roles.uplinks.first()).map(|uplink| uplink.peer.clone());
+    share.uplink.routes = {
+        let mut all: Vec<Cidr> = roles.uplinks.iter().flat_map(|uplink| uplink.routes.iter().copied()).collect();
+        all.sort();
+        all
+    };
+    share.uplink.uplinks = roles.uplinks.clone();
+    share.uplink.conflicts = roles.conflicts.clone();
+    share.uplink.detail = roles.uplink_detail.clone();
+}
+
+/// The internet status of `upstream`, with its probe's view (`health`) if it is probed.
+fn internet_status(health: Option<&probe::Health>, upstream: &Upstream, own: bool) -> InternetStatus {
+    InternetStatus {
+        upstream: upstream.interface.clone(),
+        working: upstream.working,
+        trusted: upstream.trusted && upstream.interface.is_some(),
+        state: health.map_or(probe::State::Unknown, probe::Health::state),
+        detail: health.and_then(probe::Health::detail).or_else(|| match &upstream.interface {
+            None => Some("No default route outside the mesh.".to_owned()),
+            Some(interface) if upstream.trusted => Some(format!("The default route on {interface} is trusted without probing.")),
+            Some(_) => None,
+        }),
+        last_probe_ts: health.and_then(|health| health.last_ts),
+        own,
+    }
+}
+
+/// The upstream whose internet is probed: any default route outside the tunnel, so the node's
+/// internet is always known, unless it is trusted without probing.
+fn probed(upstream: Option<&str>, trusted: bool) -> Option<&str> {
+    upstream.filter(|_| !trusted)
+}
+
+/// The client subnets to share: the live ones in their kernel order, then any seen within
+/// [`LAN_HOLD`]. Updates `seen`.
+fn held_lans(seen: &mut HashMap<(String, Cidr), Instant>, live: &[(String, Cidr)], now: Instant) -> Vec<(String, Cidr)> {
+    for key in live {
+        seen.insert(key.clone(), now);
+    }
+    seen.retain(|_, at| now.saturating_duration_since(*at) < LAN_HOLD);
+    let mut held: Vec<(String, Cidr)> = live.to_vec();
+    let mut extra: Vec<(String, Cidr)> = seen.keys().filter(|key| !live.contains(key)).cloned().collect();
+    extra.sort();
+    held.extend(extra);
+    held
+}
+
+/// A plan that failed to apply, tried again after a wait that doubles with each failure.
+#[derive(Debug, Default)]
+struct Retry {
+    plan: Option<Plan>,
+    at: Option<Instant>,
+    failures: u32,
+}
+
+/// The first wait before a failed plan is tried again, and the longest.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
+impl Retry {
+    /// `plan` failed; returns the wait before it is tried again.
+    fn failed(&mut self, plan: Plan, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let wait = share::backoff(self.failures, RETRY_FIRST, RETRY_MAX);
+        self.plan = Some(plan);
+        self.at = Some(now + wait);
+        wait
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The failed plan, once its wait is over.
+    fn due(&mut self, now: Instant) -> Option<Plan> {
+        if self.at.is_some_and(|at| now >= at) {
+            self.at = None;
+            return self.plan.clone();
+        }
+        None
+    }
+}
+
 /// Applies the newest sharing plan on its own thread, since the tools it runs are slow.
-/// Restarts our own dnsmasq if it exits.
-fn net_worker(interface: String, plans: Arc<Latest<Plan>>, vpn: Weak<Vpn>) {
-    let mut applier = share::Applier::default();
+/// A plan that fails is tried again until it applies (or a newer one comes). Restarts our
+/// own dnsmasq if it exits.
+fn net_worker(interface: String, plans: Arc<Latest<Plan>>, vpn: Weak<Vpn>, addresses: Option<std::path::PathBuf>) {
+    let mut applier = share::Applier::new(addresses);
     let mut logged = String::new();
+    let mut retry = Retry::default();
     loop {
-        let plan = plans.take(WORKER_POLL);
-        let Some(lan_interfaces) = vpn.upgrade().map(|vpn| vpn.share.lock().expect("vpn share lock").settings.lan_interfaces.clone()) else { return };
+        let plan = plans.take(WORKER_POLL).or_else(|| retry.due(Instant::now()));
+        let Some(lan_interfaces) = vpn.upgrade().map(|vpn| vpn.share.lock().expect("vpn share lock").settings.client_interfaces()) else { return };
         let Some(plan) = plan else {
             if let Err(error) = applier.tend(&lan_interfaces) {
                 match vpn.upgrade() {
@@ -955,22 +1296,67 @@ fn net_worker(interface: String, plans: Arc<Latest<Plan>>, vpn: Weak<Vpn>) {
         };
         match applier.apply(&interface, &plan, &lan_interfaces) {
             Ok(()) => {
+                retry.succeeded();
+                if let Some(vpn) = vpn.upgrade() {
+                    vpn.share.lock().expect("vpn share lock").error = None;
+                }
                 let summary = format!(
                     "{} client network(s), routes pushed by DHCP {}, gateway {}, uplink {}",
                     plan.dhcp.as_ref().map_or(0, |dhcp| dhcp.nets.len()),
                     plan.dhcp.as_ref().map_or("off".to_owned(), |dhcp| format!("{} ({}router)", dhcp.routes.len(), if dhcp.router { "" } else { "no " })),
                     if plan.nat_post.iter().any(|rule| rule.iter().any(|part| part == "MASQUERADE") && !rule.iter().any(|part| part == &interface)) { "on" } else { "off" },
-                    if plan.uplink.is_some() { "on" } else { "off" },
+                    if plan.uplinks.is_empty() { "off".to_owned() } else { plan.uplink_routes().iter().map(ToString::to_string).collect::<Vec<_>>().join(" ") },
                 );
                 // Remote routes changing alone is route churn.
                 let level = if summary == logged { log::Level::Debug } else { log::Level::Info };
                 log::log!(level, "vpn: sharing: {summary}");
                 logged = summary;
             }
-            Err(error) => match vpn.upgrade() {
-                Some(vpn) => vpn.error(format!("sharing: {error}")),
-                None => return,
-            },
+            Err(error) => {
+                let wait = retry.failed(plan, Instant::now());
+                match vpn.upgrade() {
+                    Some(vpn) => {
+                        vpn.share.lock().expect("vpn share lock").error = Some(error.to_string());
+                        vpn.error(format!("sharing: {error} (trying again in {}s)", wait.as_secs()));
+                    }
+                    None => return,
+                }
+            }
+        }
+    }
+}
+
+/// Probes the upstream's internet every [`probe::EVERY`] (sooner to confirm a change) while
+/// sharing needs it, and wakes the VPN when it comes or goes.
+fn probe_worker(vpn: Weak<Vpn>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let due = {
+            let Some(vpn) = vpn.upgrade() else { return };
+            let share = vpn.share.lock().expect("vpn share lock");
+            let now = now_ms() / 1000;
+            share.health.as_ref().filter(|health| health.fresh || health.last_ts.is_none_or(|last| now < last || now - last >= health.interval().as_secs() as i64)).map(|health| (health.interface.clone(), share.settings.upstream_dns()))
+        };
+        let Some((interface, servers)) = due else { continue };
+        let outcome = probe::probe(&interface, &servers);
+        let Some(vpn) = vpn.upgrade() else { return };
+        let changed = {
+            let mut share = vpn.share.lock().expect("vpn share lock");
+            match share.health.as_mut().filter(|health| health.interface == interface) {
+                Some(health) => {
+                    let state = health.state();
+                    let changed = health.record(outcome, now_ms() / 1000);
+                    if changed {
+                        log::info!("vpn: internet on {interface} is {}", if health.healthy { "up" } else { "down" });
+                    }
+                    // Offline and sign-in differ for the clients' DNS too.
+                    changed || state != health.state()
+                }
+                None => false,
+            }
+        };
+        if changed {
+            vpn.internet_changed.notify_one();
         }
     }
 }
@@ -1050,5 +1436,42 @@ mod tests {
         }
         let (remove, add) = route_changes(&set(&["192.168.21.0/24"]), &latest.take(Duration::ZERO).unwrap());
         assert!(remove.is_empty() && add.is_empty());
+    }
+
+    #[test]
+    fn any_upstream_is_probed_unless_trusted() {
+        assert_eq!(probed(Some("wlan0"), false), Some("wlan0"), "also on a node that neither offers nor takes internet");
+        assert_eq!(probed(Some("wlan0"), true), None);
+        assert_eq!(probed(None, false), None);
+    }
+
+    #[test]
+    fn a_plan_that_failed_is_tried_again_after_a_growing_wait() {
+        let mut retry = Retry::default();
+        let start = Instant::now();
+        let plan = Plan { ip_forward: true, ..Plan::default() };
+        assert_eq!(retry.due(start), None);
+        assert_eq!(retry.failed(plan.clone(), start), RETRY_FIRST);
+        assert_eq!(retry.due(start + Duration::from_secs(1)), None, "not yet");
+        assert_eq!(retry.due(start + RETRY_FIRST), Some(plan.clone()));
+        assert_eq!(retry.due(start + RETRY_FIRST), None, "once per failure");
+        assert_eq!(retry.failed(plan.clone(), start), RETRY_FIRST * 2);
+        for _ in 0..20 {
+            retry.failed(plan.clone(), start);
+        }
+        assert_eq!(retry.at, Some(start + RETRY_MAX), "capped");
+        retry.succeeded();
+        assert_eq!((retry.plan, retry.failures), (None, 0));
+    }
+
+    #[test]
+    fn a_client_network_that_blinks_out_is_held_for_a_moment() {
+        let lan = ("br0".to_owned(), "192.168.10.0/24".parse::<Cidr>().unwrap());
+        let mut seen = HashMap::new();
+        let start = Instant::now();
+        assert_eq!(held_lans(&mut seen, std::slice::from_ref(&lan), start), vec![lan.clone()]);
+        assert_eq!(held_lans(&mut seen, &[], start + Duration::from_secs(2)), vec![lan.clone()], "held while networkd reconfigures");
+        assert!(held_lans(&mut seen, &[], start + LAN_HOLD).is_empty(), "gone for good");
+        assert!(seen.is_empty());
     }
 }

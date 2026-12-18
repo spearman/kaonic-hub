@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::{ISSUED_AT, Keys, all_up, auth, init_log, node_limited};
 use kaonic_vpn::forward::Rule;
 use kaonic_vpn::service::VpnLimits;
-use kaonic_vpn::share::ShareSettings;
+use kaonic_vpn::share::{ClientNetwork, ShareSettings};
 use kaonic_sim_air::{Air, MediumConfig};
 use kaonic_pki::Certificate;
 
@@ -48,4 +48,11 @@ async fn a_closed_peer_leaves_no_state() {
     }
     assert!(gone, "a still holds b: {:?}, arq {:?}", a.vpn.status().peers, a.vpn.reliable.stats().keys().collect::<Vec<_>>());
     assert!(a.vpn.status().remote.is_empty());
+
+    // A custom client network set while client networks are not shared is shown as not served.
+    assert!(!a.vpn.status().lan_unserved);
+    let mut custom = a.vpn.share_settings();
+    custom.client_network = ClientNetwork::Custom { address: Ipv4Addr::new(192, 168, 50, 1), prefix: 24 };
+    a.vpn.set_share(custom).await;
+    assert!(a.vpn.status().lan_unserved);
 }

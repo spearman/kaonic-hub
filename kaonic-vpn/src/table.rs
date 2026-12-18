@@ -125,13 +125,13 @@ pub struct Table {
     tunnels: HashMap<Ipv4Addr, String>,
     /// Destinations this node forwards for peers, as their gateway.
     gateway: Vec<Cidr>,
-    /// Gateway peer this node uses, and the destinations sent to it.
-    uplink: Option<(String, Vec<Cidr>)>,
+    /// Gateway peers this node uses, and the destinations sent to each.
+    uplinks: Vec<(String, Vec<Cidr>)>,
 }
 
 impl Table {
     pub fn new(me: Ipv4Addr, local: Vec<Cidr>, network: Cidr, min_prefix_len: u8, max_prefixes: usize) -> Self {
-        Self { me, local, network, min_prefix_len, max_prefixes, system: Vec::new(), peers: HashMap::new(), routes: Vec::new(), usable: Vec::new(), tunnels: HashMap::new(), gateway: Vec::new(), uplink: None }
+        Self { me, local, network, min_prefix_len, max_prefixes, system: Vec::new(), peers: HashMap::new(), routes: Vec::new(), usable: Vec::new(), tunnels: HashMap::new(), gateway: Vec::new(), uplinks: Vec::new() }
     }
 
     /// Sets our advertised prefixes. Returns whether they changed.
@@ -153,9 +153,19 @@ impl Table {
         self.gateway = routes;
     }
 
-    /// Gateway peer and destinations to send it (None: no uplink).
-    pub fn set_uplink(&mut self, uplink: Option<(String, Vec<Cidr>)>) {
-        self.uplink = uplink;
+    /// Gateway peers and the destinations to send each (empty: no uplink). The longest
+    /// matching destination wins.
+    pub fn set_uplinks(&mut self, uplinks: Vec<(String, Vec<Cidr>)>) {
+        self.uplinks = uplinks;
+    }
+
+    /// The uplink peer for `dst`: the one with the longest matching destination.
+    fn uplink_for(&self, dst: Ipv4Addr) -> Option<&str> {
+        self.uplinks
+            .iter()
+            .filter_map(|(peer, routes)| routes.iter().filter(|route| route.contains(dst)).map(|route| route.prefix_len()).max().map(|length| (length, peer)))
+            .max_by_key(|(length, _)| *length)
+            .map(|(_, peer)| peer.as_str())
     }
 
     /// Peers advertising anything overlapping `prefix`, refused or not.
@@ -303,8 +313,8 @@ impl Table {
         if let Some((_, peer)) = self.usable.iter().find(|(prefix, _)| prefix.contains(dst)) {
             return Some(peer);
         }
-        // Otherwise, the uplink's destinations go to the gateway.
-        self.uplink.as_ref().filter(|(_, routes)| routes.iter().any(|route| route.contains(dst))).map(|(peer, _)| peer.as_str())
+        // Otherwise, uplink destinations go to their gateway.
+        self.uplink_for(dst)
     }
 
     /// Whether `peer` may send packets from `src`: its tunnel address or one of its usable prefixes.
@@ -315,8 +325,8 @@ impl Table {
         if self.usable.iter().any(|(prefix, owner)| owner == peer && prefix.contains(src)) {
             return true;
         }
-        // Replies through our gateway come from internet addresses.
-        self.uplink.as_ref().is_some_and(|(gateway, routes)| gateway == peer && !self.network.contains(src) && routes.iter().any(|route| route.contains(src)))
+        // Replies through a gateway come from addresses we send to that gateway.
+        !self.network.contains(src) && self.uplink_for(src) == Some(peer)
     }
 
     /// Whether a packet from a peer may enter: it is for us, for a network we advertise, a
@@ -326,7 +336,22 @@ impl Table {
             || self.local.iter().any(|local| local.contains(dst))
             || crate::ip::is_flooded(dst, &self.network)
             // As a gateway: offered destinations, never the tunnel network.
-            || (!self.network.contains(dst) && self.gateway.iter().any(|route| route.contains(dst)))
+            || (!self.network.contains(dst) && self.gateway_takes(dst))
+    }
+
+    /// Whether this node forwards `dst` for peers: an offered destination that no peer's
+    /// prefix or uplink destination, as long or longer, would send back into the tunnel.
+    fn gateway_takes(&self, dst: Ipv4Addr) -> bool {
+        let Some(length) = self.gateway.iter().filter(|route| route.contains(dst)).map(Cidr::prefix_len).max() else { return false };
+        let to_peer = self.usable.iter().any(|(prefix, _)| prefix.contains(dst) && prefix.prefix_len() >= length);
+        let to_uplink = self.uplinks.iter().flat_map(|(_, routes)| routes).any(|route| route.contains(dst) && route.prefix_len() >= length);
+        !to_peer && !to_uplink
+    }
+
+    /// Whether `src` is a peer's tunnel address or network: a packet from it that this node
+    /// would send into the tunnel is transit, which never goes back into the mesh.
+    pub fn peer_source(&self, src: Ipv4Addr) -> bool {
+        self.tunnels.contains_key(&src) || self.usable.iter().any(|(prefix, _)| prefix.contains(src))
     }
 }
 
@@ -494,15 +519,49 @@ mod tests {
         node.update(B, hello(B, &["10.78.7.0/24"]), 1);
         assert_eq!(node.route(Ipv4Addr::new(8, 8, 8, 8)), None);
         assert!(!node.allowed_source(B, Ipv4Addr::new(8, 8, 8, 8)));
-        node.set_uplink(Some((B.to_owned(), vec![cidr("0.0.0.0/0")])));
+        node.set_uplinks(vec![(B.to_owned(), vec![cidr("0.0.0.0/0")])]);
         assert_eq!(node.route(Ipv4Addr::new(8, 8, 8, 8)), Some(B));
         assert_eq!(node.route(Ipv4Addr::new(10, 78, 7, 5)), Some(B), "advertised prefixes still win");
         assert!(node.allowed_source(B, Ipv4Addr::new(8, 8, 8, 8)), "replies from the internet");
         assert!(!node.allowed_source(C, Ipv4Addr::new(8, 8, 8, 8)), "only from the gateway");
         assert_eq!(node.route(Ipv4Addr::new(10, 77, 9, 9)), None, "not the tunnel network");
-        node.set_uplink(Some((B.to_owned(), vec![cidr("192.168.50.0/24")])));
+        node.set_uplinks(vec![(B.to_owned(), vec![cidr("192.168.50.0/24")])]);
         assert_eq!(node.route(Ipv4Addr::new(8, 8, 8, 8)), None);
         assert_eq!(node.route(Ipv4Addr::new(192, 168, 50, 1)), Some(B));
+    }
+
+    #[test]
+    fn several_uplinks_route_by_the_longest_destination() {
+        let mut node = table(&["10.78.9.0/24"]);
+        node.set_uplinks(vec![(B.to_owned(), vec![cidr("0.0.0.0/0")]), (C.to_owned(), vec![cidr("192.168.50.0/24")])]);
+        assert_eq!(node.route(Ipv4Addr::new(8, 8, 8, 8)), Some(B));
+        assert_eq!(node.route(Ipv4Addr::new(192, 168, 50, 7)), Some(C));
+        assert!(node.allowed_source(C, Ipv4Addr::new(192, 168, 50, 7)));
+        assert!(!node.allowed_source(B, Ipv4Addr::new(192, 168, 50, 7)), "the LAN answers only through its own gateway");
+        assert!(!node.allowed_source(C, Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(node.allowed_source(B, Ipv4Addr::new(8, 8, 8, 8)));
+    }
+
+    #[test]
+    fn a_gateway_never_takes_what_it_would_send_back_into_the_tunnel() {
+        let mut gateway = table(&[]);
+        gateway.set_gateway(vec![cidr("0.0.0.0/0")]);
+        gateway.update(B, hello(B, &["192.168.20.0/24"]), 1);
+        assert!(gateway.accepts_destination(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!gateway.accepts_destination(Ipv4Addr::new(192, 168, 20, 5)), "another node's network: not through us");
+        gateway.set_uplinks(vec![(C.to_owned(), vec![cidr("172.30.0.0/16")])]);
+        assert!(!gateway.accepts_destination(Ipv4Addr::new(172, 30, 1, 1)), "sent on to another gateway: a loop");
+        assert!(gateway.peer_source(Ipv4Addr::new(192, 168, 20, 5)));
+        assert!(gateway.peer_source(tunnel_address(&cidr(NET), B)));
+        assert!(!gateway.peer_source(Ipv4Addr::new(10, 77, 0, 1)), "our own address");
+        assert!(!gateway.peer_source(Ipv4Addr::new(8, 8, 8, 8)));
+
+        // A LAN offered here while internet comes from another node.
+        let mut lan = table(&[]);
+        lan.set_gateway(vec![cidr("192.168.50.0/24")]);
+        lan.set_uplinks(vec![(C.to_owned(), vec![cidr("0.0.0.0/0")])]);
+        assert!(lan.accepts_destination(Ipv4Addr::new(192, 168, 50, 5)));
+        assert!(!lan.accepts_destination(Ipv4Addr::new(8, 8, 8, 8)));
     }
 
     #[test]

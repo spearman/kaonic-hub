@@ -16,8 +16,12 @@ use crate::app::App;
 use crate::error::{ApiError, ApiResult};
 use crate::server::ws_send;
 
-/// A request is sent again after this long without an answer...
+/// A request is sent again after this long without an answer, then after twice as long, up
+/// to `RETRY_MAX`...
 const RETRY: Duration = Duration::from_secs(3);
+const RETRY_MAX: Duration = Duration::from_secs(8);
+/// No send with less than this left of the time a request has.
+const LAST_SEND_MIN: Duration = Duration::from_secs(2);
 /// ...until this long has passed. Two hops on a busy radio can take seconds.
 pub const TIMEOUT: Duration = Duration::from_secs(24);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -102,22 +106,39 @@ fn random_id() -> ApiResult<u32> {
     Ok(u32::from_be_bytes(crate::random::bytes::<4>()?))
 }
 
-/// The node must be on our allowlist and have its link up.
-pub async fn reachable(app: &App, peer: &str) -> ApiResult<()> {
+/// This device must be the admin device and the node on its allowlist.
+pub async fn manageable(app: &App, peer: &str) -> ApiResult<()> {
     if !crate::provision::is_admin_device(app).await {
         return Err(ApiError::forbidden("not_admin_device", "Only the Kaonic Admin device can manage other nodes."));
     }
     if !crate::provision::allowlisted(app).await.contains(peer) {
         return Err(ApiError::new(StatusCode::CONFLICT, "not_whitelisted", "Add this node to the network first."));
     }
+    Ok(())
+}
+
+/// The node must be on our allowlist and have its link up.
+pub async fn reachable(app: &App, peer: &str) -> ApiResult<()> {
+    manageable(app, peer).await?;
     if !app.links.get().is_some_and(|links| links.established().iter().any(|up| up == peer)) {
         return Err(ApiError::unavailable("peer_unreachable", "This node has no secure link to this device right now. Try again in a minute."));
     }
     Ok(())
 }
 
+/// Whether `error` is a node saying it does not know the operation: an older hub. Only for
+/// operations that never answer a plain `bad_request` themselves.
+pub fn unknown_op(error: &ApiError) -> bool {
+    error.status == StatusCode::BAD_GATEWAY && error.code == "bad_request"
+}
+
 /// Asks `peer` to run `op` and waits for its answer: the node's result, or its error.
 pub async fn request(app: &App, peer: &str, op: Value) -> ApiResult<Value> {
+    request_within(app, peer, op, TIMEOUT).await
+}
+
+/// As [`request`], giving up after `limit` instead of [`TIMEOUT`].
+pub async fn request_within(app: &App, peer: &str, op: Value, limit: Duration) -> ApiResult<Value> {
     reachable(app, peer).await?;
     let op = serde_json::to_vec(&op)?;
     if op.len() > proto::MAX_BODY - 8 {
@@ -127,12 +148,21 @@ pub async fn request(app: &App, peer: &str, op: Value) -> ApiResult<Value> {
     let (sender, mut answer) = oneshot::channel();
     let entry = PendingEntry::insert((peer.to_owned(), req), sender);
     let started = Instant::now();
+    let mut backoff = kaonic_mesh::backoff::Backoff::new(RETRY, RETRY_MAX);
     let outcome = loop {
         super::send(app, peer, &Message::Request { req, op: op.clone() }).await;
-        match tokio::time::timeout(RETRY, &mut answer).await {
+        let wait = backoff.next_wait().min(limit.saturating_sub(started.elapsed()));
+        match tokio::time::timeout(wait, &mut answer).await {
             Ok(Ok(answer)) => break Some(answer),
             Ok(Err(_)) => break None,
-            Err(_) if started.elapsed() + RETRY > TIMEOUT => break None,
+            Err(_) if started.elapsed() >= limit => break None,
+            // Too little time for another send to be answered: wait for the earlier ones.
+            Err(_) if limit.saturating_sub(started.elapsed()) < LAST_SEND_MIN => {
+                break match tokio::time::timeout(limit.saturating_sub(started.elapsed()), &mut answer).await {
+                    Ok(Ok(answer)) => Some(answer),
+                    _ => None,
+                };
+            }
             Err(_) => log::debug!("remote: no answer from {peer} yet; asking again"),
         }
     };
@@ -147,6 +177,26 @@ pub async fn request(app: &App, peer: &str, op: Value) -> ApiResult<Value> {
     Err(remote_error(&body))
 }
 
+/// A node's refusals of a client network keep their code: 400 with the field, as on the node
+/// itself, or 409 where the node answers a conflict.
+const LAN_REFUSALS: [&str; 11] = [
+    "lan_mode",
+    "lan_address",
+    "lan_prefix",
+    "lan_reserved",
+    "lan_network_address",
+    "lan_broadcast_address",
+    "lan_tunnel_overlap",
+    "lan_pool_overlap",
+    "lan_setup_overlap",
+    "lan_interface_overlap",
+    "lan_conflict",
+];
+/// A node's refusals that keep their code and status.
+const REFUSALS: [&str; 2] = ["managed_by_network", "conflict"];
+/// Other codes of a node passed on, as 502; anything else is `remote_failed`.
+const PASSED_ON: [&str; 8] = ["not_available", "ptt_unavailable", "bad_request", "test_busy", "test_wait", "test_over", "vpn_unavailable", "ptt_active"];
+
 /// The node's error, as this API's: its field errors stay field errors.
 fn remote_error(body: &Value) -> ApiError {
     let message = body["message"].as_str().unwrap_or("The node refused.").chars().take(300).collect::<String>();
@@ -154,16 +204,20 @@ fn remote_error(body: &Value) -> ApiError {
         .as_object()
         .map(|fields| fields.iter().filter_map(|(field, message)| Some((field.chars().take(64).collect(), message.as_str()?.chars().take(300).collect()))).take(16).collect())
         .unwrap_or_default();
+    let code = body["code"].as_str().unwrap_or_default();
+    if let Some(code) = LAN_REFUSALS.iter().copied().find(|known| *known == code) {
+        let status = if fields.is_empty() { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        return ApiError { fields, ..ApiError::new(status, code, message) };
+    }
     if !fields.is_empty() {
         return ApiError { fields, ..ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", "Check the highlighted fields.") };
     }
-    let code = match body["code"].as_str() {
-        Some("not_available") => "not_available",
-        Some("ptt_unavailable") => "ptt_unavailable",
-        Some("bad_request") => "bad_request",
-        _ => "remote_failed",
-    };
-    ApiError::new(StatusCode::BAD_GATEWAY, code, message)
+    let known = |codes: &[&'static str]| codes.iter().copied().find(|known| *known == code);
+    match (known(&REFUSALS), known(&PASSED_ON)) {
+        (Some(code), _) => ApiError::new(StatusCode::CONFLICT, code, message),
+        (None, Some(code)) => ApiError::new(StatusCode::BAD_GATEWAY, code, message),
+        (None, None) => ApiError::new(StatusCode::BAD_GATEWAY, "remote_failed", message),
+    }
 }
 
 /* ── the shell ── */
@@ -300,6 +354,26 @@ async fn bridge(app: &App, peer: &str, session: u32, caller: &crate::auth::Calle
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_refusal_keeps_the_codes_a_client_tells_apart() {
+        let lan = remote_error(&json!({ "code": "lan_prefix", "message": "Use a mask from /16 to /30.", "fields": { "prefix": "Use a mask from /16 to /30." } }));
+        assert_eq!((lan.status, lan.code, lan.fields.len()), (StatusCode::BAD_REQUEST, "lan_prefix", 1));
+        let conflict = remote_error(&json!({ "code": "lan_conflict", "message": "Change the client network first.", "fields": {} }));
+        assert_eq!((conflict.status, conflict.code), (StatusCode::CONFLICT, "lan_conflict"));
+        let field = remote_error(&json!({ "code": "validation_failed", "message": "x", "fields": { "codename": "Too long." } }));
+        assert_eq!((field.status, field.code, field.fields["codename"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed", "Too long."));
+        for code in ["managed_by_network", "conflict"] {
+            let refused = remote_error(&json!({ "code": code, "message": "x" }));
+            assert_eq!((refused.status, refused.code), (StatusCode::CONFLICT, code));
+        }
+        let busy = remote_error(&json!({ "code": "test_busy", "message": "x" }));
+        assert_eq!((busy.status, busy.code), (StatusCode::BAD_GATEWAY, "test_busy"));
+        let other = remote_error(&json!({ "code": "usb_role_failed", "message": "The USB port could not be switched." }));
+        assert_eq!((other.status, other.code, other.message.as_str()), (StatusCode::BAD_GATEWAY, "remote_failed", "The USB port could not be switched."));
+        assert!(unknown_op(&remote_error(&json!({ "code": "bad_request", "message": "x" }))));
+        assert!(!unknown_op(&ApiError::bad_request("This request is too large to send over the radio.")));
+    }
 
     #[tokio::test]
     async fn a_request_dropped_while_waiting_leaves_no_pending_entry() {

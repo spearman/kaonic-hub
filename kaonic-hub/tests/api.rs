@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 struct Hub {
+    app: App,
     router: axum::Router,
     cookie: Option<String>,
     csrf: Option<String>,
@@ -84,8 +85,10 @@ fn hub_with(name: &str, commd: Option<Arc<kaonic_mesh::commd::Commd>>) -> Hub {
         vpn_config: None,
         plugins: Default::default(),
         commd,
+        sharing: Default::default(),
     });
     Hub {
+        app: app.clone(),
         router: kaonic_hub::router(app),
         cookie: None,
         csrf: None,
@@ -101,10 +104,25 @@ impl Hub {
         body: Option<Value>,
         csrf: bool,
     ) -> (StatusCode, Value, axum::http::HeaderMap) {
+        self.send_with(method, path, body, csrf, &[]).await
+    }
+
+    /// `send` with more request headers.
+    async fn send_with(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        csrf: bool,
+        headers: &[(header::HeaderName, &str)],
+    ) -> (StatusCode, Value, axum::http::HeaderMap) {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, "192.168.10.1");
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
         if let Some(cookie) = &self.cookie {
             request = request.header(header::COOKIE, cookie);
         }
@@ -143,6 +161,12 @@ impl Hub {
 
     async fn write(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let (status, value, _) = self.send(method, path, Some(body), true).await;
+        (status, value)
+    }
+
+    /// A JSON write with `If-Match`.
+    async fn write_if_match(&mut self, method: &str, path: &str, body: Value, if_match: &str) -> (StatusCode, Value) {
+        let (status, value, _) = self.send_with(method, path, Some(body), true, &[(header::IF_MATCH, if_match)]).await;
         (status, value)
     }
 
@@ -555,6 +579,24 @@ async fn the_vpn_capture_needs_the_vpn_and_forwarding_rules_are_kept_without_it(
 }
 
 #[tokio::test]
+async fn ping_is_only_for_addresses_on_the_mesh() {
+    let mut hub = hub("vpn-ping");
+    hub.set_up().await;
+    let (status, error) = hub.write("POST", "/api/v1/vpn/ping", json!({ "address": "8.8.8.8" })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_on_mesh")), "{error}");
+    assert!(error["details"]["fields"]["address"].is_string(), "{error}");
+    let (status, error) = hub.write("POST", "/api/v1/vpn/ping", json!({ "address": "10.77.1.2", "count": 11 })).await;
+    assert_eq!((status, error["details"]["fields"]["count"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("Use 1 to 10.")), "{error}");
+    let (status, _) = hub.write("POST", "/api/v1/vpn/ping", json!({ "address": "nope" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A tunnel address is accepted; this test hub runs no VPN to send it on.
+    let (status, error) = hub.write("POST", "/api/v1/vpn/ping", json!({ "address": "10.77.1.2" })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("vpn_unavailable")), "{error}");
+    hub.cookie = None;
+    assert_eq!(hub.write("POST", "/api/v1/vpn/ping", json!({ "address": "10.77.1.2" })).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn remote_management_is_for_the_admin_device_and_the_shell_needs_the_password_again() {
     let mut hub = hub("remote");
     hub.set_up().await;
@@ -744,7 +786,7 @@ async fn the_sub_ghz_filter_is_chosen_per_band_saved_and_handed_to_commd() {
     let fake = kaonic_mesh::commd::FakeCommd::spawn("127.0.0.1:0".parse().unwrap(), 2, r30_filters(), (863_000, 928_000))
         .await
         .unwrap();
-    let commd = Arc::new(kaonic_mesh::commd::Commd::new(fake.addr));
+    let commd = Arc::new(kaonic_mesh::commd::Commd::new(fake.addr, "kaonic-hub/test"));
     let mut hub = hub_with("filter", Some(commd));
 
     // Changing it is for the signed-in admin.
@@ -798,7 +840,7 @@ async fn the_sub_ghz_filter_is_chosen_per_band_saved_and_handed_to_commd() {
 async fn without_commd_the_filter_choice_is_kept_and_shown_unavailable() {
     // A port nobody answers on.
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let commd = Arc::new(kaonic_mesh::commd::Commd::new(silent.local_addr().unwrap()));
+    let commd = Arc::new(kaonic_mesh::commd::Commd::new(silent.local_addr().unwrap(), "kaonic-hub/test"));
     let mut hub = hub_with("filter-down", Some(commd));
     hub.set_up().await;
 
@@ -868,10 +910,14 @@ async fn test_messages_are_checked_and_need_a_radio() {
 async fn moving_the_mesh_needs_a_mesh() {
     let mut hub = self::hub("mesh-radio");
     hub.set_up().await;
-    let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", json!({ "module": 2 })).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
-    let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", json!({ "module": 1 })).await;
-    assert_eq!((status, error["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("mesh_unavailable")), "{error}");
+    for bad in [json!({ "module": 2 }), json!({ "band": "c_sub" }), json!({})] {
+        let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    }
+    for good in [json!({ "module": 1 }), json!({ "band": "b_24" })] {
+        let (status, error) = hub.write("PUT", "/api/v1/radio/mesh", good).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("mesh_unavailable")), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -892,4 +938,340 @@ async fn the_clock_is_read_by_viewers_and_set_only_within_range() {
     // A development hub never sets its host's clock.
     let (status, body) = hub.write("PUT", "/api/v1/system/time", json!({ "now_ms": 1_800_000_000_000_i64 })).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+#[tokio::test]
+async fn the_event_log_shows_its_newest_lines_and_downloads_with_the_report() {
+    let mut hub = self::hub("event-log");
+    let dir = std::env::temp_dir().join(format!("kh-api-{}-event-log-logs", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    kaonic_hub::eventlog::init(dir.clone());
+    for n in 0..120 {
+        kaonic_hub::eventlog::record("test", format_args!("line {n}"));
+    }
+    hub.set_up().await;
+    let (status, body) = hub.get("/api/v1/system/logs").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 100, "the newest 100 by default");
+    assert!(lines.last().unwrap().as_str().unwrap().ends_with("line 119"));
+    assert!(lines.first().unwrap().as_str().unwrap().ends_with("line 20"));
+    let (status, _) = hub.get("/api/v1/system/logs?lines=0").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _, headers) = hub.send("GET", "/api/v1/system/logs/download", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"kaonic-logs-"));
+    // A member not yet provisioned holds no group key.
+    let (_, device) = hub.get("/api/v1/device").await;
+    assert!(device["ptt_key"].is_null(), "{device}");
+}
+
+#[tokio::test]
+async fn telemetry_records_between_start_and_stop_and_downloads_as_a_file() {
+    let mut hub = self::hub("telemetry");
+    let dir = std::env::temp_dir().join(format!("kh-api-{}-telemetry-run", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    kaonic_hub::telemetry::init(&dir);
+    hub.set_up().await;
+    let (status, body) = hub.get("/api/v1/system/telemetry").await;
+    assert_eq!((status, body["state"].as_str(), body["max_secs"].as_u64()), (StatusCode::OK, Some("idle"), Some(1800)));
+    let (status, _, _) = hub.send("GET", "/api/v1/system/telemetry/download", None, false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = hub.write("POST", "/api/v1/system/telemetry/start", json!({})).await;
+    assert_eq!((status, body["state"].as_str()), (StatusCode::OK, Some("recording")), "{body}");
+    let (status, _) = hub.write("POST", "/api/v1/system/telemetry/start", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    kaonic_hub::telemetry::event(|| json!({ "kind": "test" }));
+    let (status, body) = hub.write("POST", "/api/v1/system/telemetry/stop", json!({})).await;
+    assert_eq!((status, body["state"].as_str(), body["reason"].as_str()), (StatusCode::OK, Some("stopped"), Some("stopped")), "{body}");
+    assert!(body["records"].as_u64().unwrap() >= 3, "{body}");
+
+    let (status, _, headers) = hub.send("GET", "/api/v1/system/telemetry/download", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers[axum::http::header::CONTENT_DISPOSITION].to_str().unwrap().contains(".ktl"));
+    let file = std::fs::read(dir.join("telemetry.ktl")).unwrap();
+    assert_eq!(&file[..5], b"KTL1\x01");
+    assert_eq!(file.len() as u64, body["bytes"].as_u64().unwrap());
+}
+
+
+/// A request body that never sends anything.
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn an_os_upload_dropped_half_way_leaves_room_for_the_next() {
+    let mut hub = self::hub("os-upload-dropped");
+    hub.set_up().await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/system/os/upload")
+        .header(header::HOST, "kaonic.local")
+        .header(header::ORIGIN, "https://kaonic.local")
+        .header(header::COOKIE, hub.cookie.clone().unwrap())
+        .header("x-kaonic-csrf", hub.csrf.clone().unwrap())
+        .header(header::CONTENT_LENGTH, "1000")
+        .body(Body::new(Stalled))
+        .unwrap();
+    let upload = hub.router.clone().oneshot(request);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(300), upload).await.is_err(), "the upload waits for its body");
+    let (status, os) = hub.get("/api/v1/system/os").await;
+    assert_eq!((status, &os["update"]), (StatusCode::OK, &Value::Null), "{os}");
+}
+
+#[tokio::test]
+async fn the_admin_chooses_the_exit_for_the_network_and_nodes_opt_out_locally() {
+    let mut hub = hub("sharing");
+    let (_, phrase) = hub.write("POST", "/api/v1/setup/seed-phrase", json!({ "words": 12 })).await;
+    let words: Vec<&str> = phrase["words"].as_array().unwrap().iter().map(|word| word.as_str().unwrap()).collect();
+    let (status, body) = hub.write("POST", "/api/v1/setup", json!({ "mode": "admin", "codename": "kaonadm1", "seed_phrase": words.join(" ") })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, device) = hub.get("/api/v1/device").await;
+    let me = device["identity_hash"].as_str().unwrap().to_owned();
+
+    // No network settings yet: each node's own settings rule.
+    let (status, network) = hub.get("/api/v1/network").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(network["sharing"]["generation"], 0);
+    assert_eq!(network["sharing"]["can_edit"], true);
+    assert_eq!(network["sharing"]["exits"], json!([]));
+    let ids: Vec<&str> = network["sources"].as_array().unwrap().iter().map(|port| port["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["wifi_client", "usb_phone", "mesh_gateway"], "the ids older UIs know, and no others");
+    let ids: Vec<&str> = network["consumers"].as_array().unwrap().iter().map(|port| port["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["hotspot", "usb_computer", "mesh_peers"]);
+    assert_eq!(network["sources"][2]["enabled"], true, "mesh internet is on by default");
+    assert_eq!(network["consumers"][2]["enabled"], false);
+
+    // This node becomes the exit: generation 1.
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!(status, StatusCode::OK, "{network}");
+    assert_eq!(network["sharing"]["generation"], 1);
+    assert_eq!(network["sharing"]["exits"], json!([me]));
+    let (_, sharing) = hub.get("/api/v1/network/sharing").await;
+    assert_eq!((sharing["generation"].as_u64(), sharing["can_edit"].as_bool()), (Some(1), Some(true)));
+    assert_eq!(sharing["nodes"][0]["id"], me.as_str());
+    assert_eq!(sharing["nodes"][0]["error"], "vpn_off", "no VPN in this test");
+    // The node's own gateway and uplink are the network's now.
+    let (status, error) = hub.write("PUT", "/api/v1/vpn/uplink", json!({ "enabled": true })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("managed_by_network")));
+
+    // Edits based on an old generation are refused.
+    let (status, error) = hub.write_if_match("PUT", "/api/v1/network/sharing", json!({ "exits": [], "opt_out": [] }), "0").await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("stale_generation")));
+    let (status, error) = hub.write_if_match("PUT", "/api/v1/network/sharing", json!({ "exits": ["ab".repeat(16)] }), "1").await;
+    assert_eq!((status, error["details"]["fields"]["exits"].is_string()), (StatusCode::UNPROCESSABLE_ENTITY, true), "not in this network");
+    let (status, sharing) = hub.write_if_match("PUT", "/api/v1/network/sharing", json!({ "exits": [], "opt_out": [] }), "1").await;
+    assert_eq!((status, sharing["generation"].as_u64()), (StatusCode::OK, Some(2)), "{sharing}");
+    assert_eq!(sharing["exits"], json!([]));
+    // Opt-outs left out of a PUT are kept; exits are replaced.
+    let member = "cd".repeat(16);
+    let (status, sharing) = hub.write_if_match("PUT", "/api/v1/network/sharing", json!({ "exits": [me], "opt_out": [member] }), "2").await;
+    assert_eq!((status, sharing["opt_out"].clone()), (StatusCode::OK, json!([member])), "{sharing}");
+    let (status, sharing) = hub.write_if_match("PUT", "/api/v1/network/sharing", json!({ "exits": [] }), "3").await;
+    assert_eq!((status, sharing["exits"].clone(), sharing["opt_out"].clone()), (StatusCode::OK, json!([]), json!([member])), "{sharing}");
+    // This node as an exit is added to the others, never replacing them.
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!((status, network["sharing"]["exits"].clone()), (StatusCode::OK, json!([me])));
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "consumers": { "mesh_peers": false } })).await;
+    assert_eq!((status, network["sharing"]["exits"].clone(), network["sharing"]["generation"].as_u64()), (StatusCode::OK, json!([]), Some(6)));
+
+    // Taking no internet from the mesh is this node's own choice.
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "sources": { "mesh_gateway": false } })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((network["sources"][2]["enabled"].as_bool(), network["sources"][2]["status"].as_str()), (Some(false), Some("off")));
+    assert_eq!(network["sharing"]["generation"], 6, "not signed");
+}
+
+#[tokio::test]
+async fn only_the_admin_device_chooses_the_exit() {
+    let mut hub = hub("sharing-member");
+    hub.set_up().await;
+    let (_, network) = hub.get("/api/v1/network").await;
+    assert_eq!(network["sharing"]["can_edit"], false);
+    let (status, error) = hub.write("PATCH", "/api/v1/network", json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!((status, error["code"].as_str(), error["message"].as_str()), (StatusCode::FORBIDDEN, Some("admin_only"), Some("Only the Kaonic Admin can choose the exit.")));
+    assert_eq!(hub.write("PATCH", "/api/v1/network", json!({ "consumers": { "mesh_peers": false } })).await.0, StatusCode::OK, "off is already off");
+    let (status, error) = hub.write("PUT", "/api/v1/network/sharing", json!({ "exits": [] })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::FORBIDDEN, Some("admin_only")));
+    let (_, sharing) = hub.get("/api/v1/network/sharing").await;
+    assert_eq!((sharing["generation"].as_u64(), sharing["nodes"].as_array().map(Vec::len)), (Some(0), Some(1)));
+}
+
+#[tokio::test]
+async fn the_client_network_is_automatic_or_chosen_and_checked() {
+    let mut hub = hub("client-network");
+    hub.set_up().await;
+    let (_, network) = hub.get("/api/v1/network").await;
+    let lan = &network["lan"];
+    assert_eq!((lan["mode"].as_str(), lan["setup_address"].as_str(), lan["conflict"].is_null()), (Some("auto"), Some("192.168.10.1"), true), "{lan}");
+    assert!(lan["address"].is_string() && lan["subnet"].is_string() && lan["prefix"].is_u64(), "older UIs read address and subnet");
+
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "lan": { "mode": "custom", "address": "192.168.50.1", "prefix": 24 } })).await;
+    assert_eq!(status, StatusCode::OK, "{network}");
+    assert_eq!(network["lan"], json!({ "mode": "custom", "address": "192.168.50.1", "prefix": 24, "subnet": "192.168.50.0/24", "setup_address": "192.168.10.1", "conflict": null, "detail": null }));
+    assert_eq!(hub.get("/api/v1/network").await.1["lan"]["subnet"], "192.168.50.0/24", "stored");
+
+    for (lan, code, field) in [
+        (json!({ "mode": "custom", "address": "192.168.50.0", "prefix": 24 }), "lan_network_address", "address"),
+        (json!({ "mode": "custom", "address": "192.168.50.255", "prefix": 24 }), "lan_broadcast_address", "address"),
+        (json!({ "mode": "custom", "address": "192.168.50.1", "prefix": 8 }), "lan_prefix", "prefix"),
+        (json!({ "mode": "custom", "address": "10.77.3.1", "prefix": 24 }), "lan_tunnel_overlap", "address"),
+        (json!({ "mode": "custom", "address": "10.78.3.1", "prefix": 24 }), "lan_pool_overlap", "address"),
+        (json!({ "mode": "custom", "address": "10.79.3.1", "prefix": 24 }), "lan_pool_overlap", "address"),
+        (json!({ "mode": "custom", "address": "192.168.10.1", "prefix": 24 }), "lan_setup_overlap", "address"),
+        (json!({ "mode": "custom", "address": "169.254.0.1", "prefix": 16 }), "lan_reserved", "address"),
+        (json!({ "mode": "custom", "address": "nope", "prefix": 24 }), "lan_address", "address"),
+        (json!({ "mode": "custom", "address": "192.168.50.1" }), "lan_prefix", "prefix"),
+        (json!({ "mode": "sideways" }), "lan_mode", "mode"),
+    ] {
+        let (status, error) = hub.write("PATCH", "/api/v1/network", json!({ "lan": lan })).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::BAD_REQUEST, Some(code)), "{lan}: {error}");
+        assert!(error["message"].as_str().is_some_and(|message| !message.is_empty()) && error["details"]["fields"][field].is_string(), "{error}");
+    }
+    let (status, _) = hub.write("PATCH", "/api/v1/network", json!({ "lan": { "mode": "auto" }, "usb_role": "sideways" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(hub.get("/api/v1/network").await.1["lan"]["mode"], "custom", "refused patches change nothing");
+
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "lan": { "mode": "auto" } })).await;
+    assert_eq!((status, network["lan"]["mode"].as_str()), (StatusCode::OK, Some("auto")));
+}
+
+#[tokio::test]
+async fn a_patch_refused_part_way_leaves_the_usb_port_as_it_was() {
+    let mut hub = hub("patch-order");
+    hub.set_up().await;
+    // Not the admin device: making this node an exit is refused before the USB port moves.
+    let (status, _) = hub.write("PATCH", "/api/v1/network", json!({ "usb_role": "upstream", "consumers": { "mesh_peers": true } })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(hub.get("/api/v1/network").await.1["usb_role"], "client");
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "usb_role": "upstream", "expose": { "wifi_client": false } })).await;
+    assert_eq!((status, network["usb_role"].as_str()), (StatusCode::OK, Some("upstream")), "{network}");
+    assert_eq!(network["usb_upstream"]["status"], "waiting");
+    let detail = network["usb_upstream"]["detail"].as_str().unwrap_or_default();
+    assert_eq!(detail, "Nothing on USB (not saved yet)");
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "usb_role": "client" })).await;
+    assert_eq!((status, network["usb_role"].as_str()), (StatusCode::OK, Some("client")));
+}
+
+#[tokio::test]
+async fn upstream_networks_are_reachable_from_the_mesh_unless_switched_off() {
+    let mut hub = hub("expose");
+    hub.set_up().await;
+    let (_, network) = hub.get("/api/v1/network").await;
+    let wifi = network["sources"].as_array().unwrap().iter().find(|port| port["id"] == "wifi_client").unwrap().clone();
+    assert_eq!(wifi["mesh"]["enabled"], true, "{wifi}");
+    assert!(wifi["mesh"]["network"].is_null() && wifi["mesh"]["mapped"].is_null() && wifi["mesh"]["detail"].is_string(), "{wifi}");
+    assert_eq!(network["usb_upstream"]["mesh"]["enabled"], true);
+    assert!(network["consumers"].as_array().unwrap().iter().all(|port| port.get("mesh").is_none()), "only the two upstreams");
+    assert_eq!(network["sources"].as_array().unwrap().len(), 3, "no new source ids for older UIs");
+
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "expose": { "wifi_client": false } })).await;
+    assert_eq!(status, StatusCode::OK, "{network}");
+    let wifi = network["sources"].as_array().unwrap().iter().find(|port| port["id"] == "wifi_client").unwrap().clone();
+    assert_eq!((wifi["mesh"]["enabled"].as_bool(), wifi["mesh"]["detail"].as_str()), (Some(false), Some("Switched off: not reachable from the mesh.")));
+    assert_eq!(network["usb_upstream"]["mesh"]["enabled"], true, "each has its own switch");
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "expose": { "usb_computer_internet": false } })).await;
+    assert_eq!((status, network["usb_upstream"]["mesh"]["enabled"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(hub.get("/api/v1/network").await.1["usb_upstream"]["mesh"]["enabled"], false, "stored");
+    let (status, _) = hub.write("PATCH", "/api/v1/network", json!({ "expose": { "hotspot": true } })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, network) = hub.write("PATCH", "/api/v1/network", json!({ "expose": { "wifi_client": true, "usb_computer_internet": true } })).await;
+    assert_eq!((status, network["usb_upstream"]["mesh"]["enabled"].as_bool()), (StatusCode::OK, Some(true)));
+}
+
+#[tokio::test]
+async fn discovery_is_read_by_viewers_and_switched_by_the_admin() {
+    let mut hub = hub("discovery");
+    assert_eq!(hub.get("/api/v1/system/discovery").await.0, StatusCode::UNAUTHORIZED);
+    hub.set_up().await;
+    let (status, discovery) = hub.get("/api/v1/system/discovery").await;
+    assert_eq!((status, &discovery), (StatusCode::OK, &json!({ "discoverable": true, "published": false })), "on by default; no avahi here");
+    let (status, discovery) = hub.write("PATCH", "/api/v1/system/discovery", json!({ "discoverable": false })).await;
+    assert_eq!((status, discovery["discoverable"].as_bool()), (StatusCode::OK, Some(false)), "{discovery}");
+    assert_eq!(hub.get("/api/v1/system/discovery").await.1["discoverable"], false);
+    // Nothing to change is no change; unknown fields are refused.
+    let (status, discovery) = hub.write("PATCH", "/api/v1/system/discovery", json!({})).await;
+    assert_eq!((status, discovery["discoverable"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(hub.write("PATCH", "/api/v1/system/discovery", json!({ "published": true })).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(hub.write("PATCH", "/api/v1/system/discovery", json!({ "discoverable": "yes" })).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A write without the CSRF token is refused.
+    let (status, _, _) = hub.send("PATCH", "/api/v1/system/discovery", Some(json!({ "discoverable": true })), false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(hub.get("/api/v1/system/discovery").await.1["discoverable"], false);
+}
+
+#[tokio::test]
+async fn a_member_device_reads_and_changes_no_other_nodes_network() {
+    let mut hub = hub("remote-network-member");
+    hub.set_up().await;
+    let path = format!("/api/v1/peers/{}/remote/network", "ab".repeat(16));
+    let (status, error) = hub.get(&path).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin_device")), "{error}");
+    for patch in [json!({ "expose": { "wifi_client": false } }), json!({ "consumers": { "mesh_peers": true } })] {
+        let (status, error) = hub.write("PATCH", &path, patch).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::FORBIDDEN, Some("not_admin_device")), "{error}");
+    }
+    assert_eq!(hub.write("PATCH", &path, json!({ "consumers": { "mesh": true } })).await.0, StatusCode::UNPROCESSABLE_ENTITY, "unknown switch");
+    hub.cookie = None;
+    assert_eq!(hub.get(&path).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_nodes_exit_is_signed_only_after_the_rest_of_its_network_patch_is_taken() {
+    use kaonic_hub::sharing::sync::Digest;
+    let mut hub = hub("remote-network-admin");
+    let (_, phrase) = hub.write("POST", "/api/v1/setup/seed-phrase", json!({ "words": 12 })).await;
+    let words: Vec<&str> = phrase["words"].as_array().unwrap().iter().map(|word| word.as_str().unwrap()).collect();
+    let (status, body) = hub.write("POST", "/api/v1/setup", json!({ "mode": "admin", "codename": "kaonadm1", "seed_phrase": words.join(" ") })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A node outside the network is refused before anything else.
+    let stranger = format!("/api/v1/peers/{}/remote/network", "ab".repeat(16));
+    let (status, error) = hub.get(&stranger).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("not_whitelisted")), "{error}");
+    for patch in [json!({ "expose": { "wifi_client": false } }), json!({ "consumers": { "mesh_peers": true } })] {
+        let (status, error) = hub.write("PATCH", &stranger, patch).await;
+        assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("not_whitelisted")), "{error}");
+    }
+
+    // A node of the network, with no link to it in this test.
+    let node = kaonic_hub::identity::NodeIdentity::generate().unwrap().public().hash();
+    let admin = hub.app.secrets(|keys| Ok(keys.get(kaonic_hub::api::NODE_IDENTITY).unwrap().expose().to_vec())).await.unwrap();
+    let admin = kaonic_hub::identity::NodeIdentity::from_bytes(&admin.try_into().unwrap());
+    let allowlist = kaonic_trust::Allowlist::sign(admin.signing_key(), 1000, [node]).unwrap().as_bytes().to_vec();
+    hub.app.secrets(move |keys| keys.set(kaonic_hub::api::TRUST_ALLOWLIST, allowlist)).await.unwrap();
+    let (node, path) = (node.to_hex(), format!("/api/v1/peers/{}/remote/network", node.to_hex()));
+    let generation = |sharing: &Value| sharing["generation"].as_u64();
+    let (status, error) = hub.get(&path).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("peer_unreachable")), "{error}");
+    let (status, error) = hub.write("PATCH", &path, json!({ "expose": { "wifi_client": false } })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("peer_unreachable")), "{error}");
+    // Its hub was never heard to know network sharing: it cannot be an exit yet.
+    let (status, error) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("exit_unsupported")), "{error}");
+    hub.app.sharing.gossip.with(|engine| engine.received(&node, &Digest { generation: 0, hash: [0; 4], state: 0 }.encode(), std::time::Instant::now(), 0, std::time::Duration::ZERO, &[]));
+
+    // The rest of the patch does not reach the node: nothing is signed.
+    let (status, error) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": true }, "expose": { "wifi_client": false } })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("peer_unreachable")), "{error}");
+    let (_, sharing) = hub.get("/api/v1/network/sharing").await;
+    assert_eq!((generation(&sharing), &sharing["exits"]), (Some(0), &json!([])), "{sharing}");
+
+    // The exit alone is signed and spreads by itself: 202 with the admin's view.
+    let (status, sharing) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!((status, generation(&sharing), &sharing["exits"]), (StatusCode::ACCEPTED, Some(1), &json!([node])), "{sharing}");
+    // Already the exit: nothing is signed, and the node still does not answer.
+    let (status, error) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": true } })).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("peer_unreachable")), "{error}");
+    let (status, sharing) = hub.write("PATCH", &path, json!({ "consumers": { "mesh_peers": false } })).await;
+    assert_eq!((status, generation(&sharing), &sharing["exits"]), (StatusCode::ACCEPTED, Some(2), &json!([])), "{sharing}");
 }

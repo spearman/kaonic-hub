@@ -143,7 +143,7 @@ pub async fn become_member(app: &App) {
 
 /// Setup is done once the role is saved; devices set up before the password became optional
 /// have a password instead.
-async fn is_set_up(app: &App) -> ApiResult<bool> {
+pub async fn is_set_up(app: &App) -> ApiResult<bool> {
     Ok(app.store.call(|c| Ok(settings::get(c, ROLE)?.is_some() || account::has_password(c)?)).await?)
 }
 

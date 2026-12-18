@@ -64,6 +64,10 @@ pub trait Radio: Send {
     fn restart_hotspot(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+    /// Powers the Wi-Fi module on, or off while neither the client nor the hotspot uses it.
+    fn set_power(&mut self, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// How often the running hotspot is checked.
@@ -324,6 +328,8 @@ struct Service {
     /// When the running hotspot was last checked.
     hotspot_checked: std::time::Instant,
     antenna_external: bool,
+    /// Whether the Wi-Fi module was last powered on or off; None before the first change.
+    powered: Option<bool>,
     address: Option<String>,
     signal: Option<i32>,
     /// Why the client is switched on but not running (wpa_supplicant would not start).
@@ -432,6 +438,7 @@ impl Service {
             hotspot_frequency: None,
             hotspot_checked: std::time::Instant::now(),
             antenna_external,
+            powered: None,
             address: None,
             signal: None,
             fault: None,
@@ -439,8 +446,30 @@ impl Service {
         }
     }
 
+    /// Powers the module on or off, when that changes.
+    fn power(&mut self, on: bool) {
+        if self.powered == Some(on) {
+            return;
+        }
+        match self.radio.set_power(on) {
+            Ok(()) => {
+                log::info!("wifi: module powered {}", if on { "on" } else { "off: no client or hotspot" });
+                self.powered = Some(on);
+            }
+            Err(error) => log::warn!("wifi: powering the module {}: {error}", if on { "on" } else { "off" }),
+        }
+    }
+
+    /// Off once neither the client nor the hotspot is on.
+    fn power_off_if_unused(&mut self) {
+        if !self.client_on && !self.hotspot_on {
+            self.power(false);
+        }
+    }
+
     /// Applies the saved state at start.
     fn bring_up(&mut self) {
+        self.power(self.client_on || self.hotspot_on);
         if self.radio.antenna_supported()
             && let Err(error) = self.radio.set_antenna(self.antenna_external)
         {
@@ -587,6 +616,9 @@ impl Service {
             }
             Message::SetClient { on, reply } => {
                 if on != self.client_on {
+                    if on {
+                        self.power(true);
+                    }
                     self.client_on = on;
                     self.save_setting(CLIENT_ON, on);
                     // The hotspot moves between wlan0 (alone) and uap0 (next to the client): stop it first.
@@ -599,15 +631,20 @@ impl Service {
                         self.client_down()
                     }
                     self.apply_hotspot_now();
+                    self.power_off_if_unused();
                 }
                 let _ = reply.send(Ok(self.view()));
                 self.changed();
             }
             Message::SetHotspotOn { on, reply } => {
                 if on != self.hotspot_on {
+                    if on {
+                        self.power(true);
+                    }
                     self.hotspot_on = on;
                     self.save_setting(HOTSPOT_ON, on);
                     self.apply_hotspot();
+                    self.power_off_if_unused();
                 }
                 let _ = reply.send(Ok(self.view()));
                 self.changed();

@@ -63,6 +63,7 @@ fn app(name: &str) -> (App, std::path::PathBuf) {
         vpn_config: None,
         plugins: Default::default(),
         commd: None,
+        sharing: Default::default(),
     });
     (app, dir)
 }

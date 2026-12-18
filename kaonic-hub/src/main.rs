@@ -50,6 +50,8 @@ struct Args {
     /// kaonic-commd's control port; by default on this device, none in `--dev`.
     commd: Option<SocketAddr>,
     no_commd: bool,
+    /// The event log's directory; `<state-dir>/logs` in `--dev`.
+    log_dir: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
@@ -70,6 +72,7 @@ fn args() -> Result<Args, String> {
         plugins: Default::default(),
         commd: None,
         no_commd: false,
+        log_dir: None,
     };
     // On by default: a provisioned node shares the mesh with its clients.
     let mut vpn_on = true;
@@ -78,10 +81,11 @@ fn args() -> Result<Args, String> {
         network: "10.77.0.0/16".parse().expect("valid prefix"),
         interface: "kaonic0".into(),
         advertise: Vec::new(),
-        // One radio frame carries 896 B of Reticulum packet: 799 B of link payload over relays.
-        max_packet: 799,
+        // One FEC radio frame carries up to about 1.9 KB of Reticulum packet: the tunnel's MTU is 1500.
+        max_packet: 1900,
         limits: Default::default(),
         share: Default::default(),
+        managed: None,
         forward: kaonic_vpn::forward::defaults(),
     };
     let mut iter = std::env::args().skip(1);
@@ -101,6 +105,7 @@ fn args() -> Result<Args, String> {
             "--no-wifi" => args.no_wifi = true,
             "--commd" => args.commd = Some(value()?.parse().map_err(|_| "--commd: not an address")?),
             "--no-commd" => args.no_commd = true,
+            "--log-dir" => args.log_dir = Some(value()?.into()),
             "--installer-socket" => args.plugins.installer = value()?.into(),
             "--plugin-api-dir" => args.plugins.api_dir = value()?.into(),
             // Log the A/B boot commands instead of running them (always so off Linux).
@@ -229,6 +234,17 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::set_permissions(&args.run_dir, std::fs::Permissions::from_mode(0o711))?;
     }
     let dev = args.dev.is_some();
+    // First of all: after a reboot the hub's DHCP config in /etc has lost the files in /run it
+    // reads, and dnsmasq cannot serve with it.
+    if !dev && cfg!(target_os = "linux") {
+        let interfaces = kaonic_vpn::share::ShareSettings::default().lan_interfaces;
+        match tokio::task::spawn_blocking(move || kaonic_vpn::share::release_stale(&interfaces)).await {
+            Ok(Ok(true)) => log::info!("vpn: the DHCP config left from before the reboot is put back as the image has it"),
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Err(error) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+        }
+    }
 
     let store = kaonic_store::Store::open(&args.state_dir.join("hub.db"))?;
     // The radio chosen on the Radio page wins over --radio (the emulator's air keeps its own).
@@ -261,6 +277,8 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map(|bytes| kaonic_hub::identity::NodeIdentity::from_bytes(&bytes))
     };
     let keystore = Arc::new(Mutex::new(keystore));
+    kaonic_hub::telemetry::init(&args.run_dir);
+    kaonic_hub::eventlog::init(args.log_dir.clone().unwrap_or_else(|| if dev { args.state_dir.join("logs") } else { "/var/log/kaonic-hub".into() }));
 
     let device = Device::new(&args.root);
     let bus = Bus::new();
@@ -322,7 +340,8 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         vpn_error: Default::default(),
         vpn_config: args.vpn.clone(),
         plugins: Default::default(),
-        commd: commd_addr(&args, dev).map(|addr| std::sync::Arc::new(kaonic_mesh::commd::Commd::new(addr))),
+        commd: commd_addr(&args, dev).map(|addr| std::sync::Arc::new(kaonic_mesh::commd::Commd::new(addr, concat!("kaonic-hub/", env!("CARGO_PKG_VERSION"))))),
+        sharing: Default::default(),
     });
     // Before anything is stored with a time: a board without a battery clock boots unset.
     kaonic_hub::timesync::restore(&app).await;
@@ -333,20 +352,41 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         (false, Some(identity)) => start_mesh(app, identity, &args).await,
         _ => app,
     };
+    wifi_off_once(&app).await;
+    kaonic_hub::usb::restore(&app).await;
+    kaonic_hub::sharing::load(&app).await;
     background(app.clone());
+    if !dev {
+        kaonic_hub::mdns::spawn(&app, args.root.join("etc/avahi/services"), args.https.port());
+    }
     kaonic_hub::provision::serve(app.clone());
     kaonic_hub::api::boot::after_start();
     kaonic_hub::api::radio::spawn_producers(app.clone());
     kaonic_hub::api::radio_bands::restore_other_bands(&app).await;
     kaonic_hub::api::radio_bands::spawn(app.clone());
+    kaonic_hub::api::media::restore(app.clone());
     kaonic_hub::remote::spawn(app.clone());
     if kaonic_hub::secure::start_links(&app).await.is_some() {
         kaonic_hub::secure::start_group(&app).await;
         kaonic_hub::timesync::spawn(&app);
+        kaonic_hub::adapt::spawn_reports(&app);
         let _ = app.ptt.set(kaonic_hub::ptt::Ptt::start(&app, args.ptt_udp_port).await);
+        kaonic_hub::sharing::spawn(&app);
         if let Some(config) = app.vpn_config.clone() {
             let config = kaonic_hub::api::vpn::with_stored_share(&app, config).await;
+            let config = kaonic_hub::sharing::with_managed(&app, config).await;
             kaonic_hub::secure::start_vpn(&app, config).await;
+        }
+        kaonic_hub::sharing::apply(&app).await;
+    }
+    // Without the VPN nothing keeps the DHCP and firewall set-up a hub that ran before left.
+    if app.vpn.get().is_none() && !dev && cfg!(target_os = "linux") {
+        let tun = app.vpn_config.as_ref().map_or_else(|| "kaonic0".to_owned(), |config| config.interface.clone());
+        let interfaces = kaonic_hub::api::vpn::current_share(&app).await.lan_interfaces;
+        match tokio::task::spawn_blocking(move || kaonic_vpn::share::release_system(&tun, &interfaces)).await {
+            Ok(Err(error)) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Err(error) => log::warn!("vpn: cannot put the DHCP config back: {error}"),
+            Ok(Ok(())) => {}
         }
     }
     // The plugin API's sockets and the mesh bridge, on the links if they run.
@@ -385,6 +425,35 @@ async fn run(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Temporary: a device updated to 0.3.4 or later turns its Wi-Fi client and hotspot off on its
+/// first start, so the module is powered off. Done once; either can be turned on again afterwards.
+/// A device not set up yet is new, not updated: its Wi-Fi is left alone (setup may need it).
+async fn wifi_off_once(app: &App) {
+    const DONE: &str = "migration.wifi_off_0_3_4";
+    let done = app.store.call(|c| kaonic_store::settings::get_bool(c, DONE, false)).await.unwrap_or(true);
+    if done {
+        return;
+    }
+    match kaonic_hub::api::is_set_up(app).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = app.store.call(|c| kaonic_store::settings::set_bool(c, DONE, true)).await;
+            return;
+        }
+        // Not known: decided at the next start.
+        Err(_) => return,
+    }
+    let client = app.wifi.set_client(false).await;
+    let hotspot = app.wifi.set_hotspot_on(false).await;
+    match (client, hotspot) {
+        (Ok(_), Ok(_)) => {
+            log::info!("wifi: turned off once after the update");
+            let _ = app.store.call(|c| kaonic_store::settings::set_bool(c, DONE, true)).await;
+        }
+        (client, hotspot) => log::warn!("wifi: could not turn off after the update (client {:?}, hotspot {:?}); trying again next start", client.err(), hotspot.err()),
+    }
+}
+
 /// Starts Reticulum on the radio. Without a radio the hub still runs; the mesh pages say so.
 async fn start_mesh(app: App, identity: kaonic_hub::identity::NodeIdentity, args: &Args) -> App {
     let info = match kaonic_hub::api::node_info(&app).await {
@@ -419,7 +488,8 @@ async fn start_mesh(app: App, identity: kaonic_hub::identity::NodeIdentity, args
 }
 
 /// The mesh radio's settings: as saved (`radio.<iface>` = frequency,channel,spacing,mcs,opt,power),
-/// else the fielded defaults, which are then saved so they survive whatever reconfigures the driver.
+/// else the fielded defaults for this board, which are then saved so they survive whatever
+/// reconfigures the driver.
 async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioSettings {
     let key = format!("radio.{iface}");
     let stored_key = key.clone();
@@ -429,6 +499,7 @@ async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioS
         .await
         .ok()
         .flatten();
+    let limits = kaonic_hub::api::radio_bands::tx_limits(app, usize::from(iface.ends_with("_b"))).await;
     let parsed = stored.as_deref().and_then(|text| {
         let fields: Vec<u64> = text
             .split(',')
@@ -445,17 +516,23 @@ async fn radio_settings(app: &App, iface: &str) -> kaonic_mesh::settings::RadioS
         else {
             return None;
         };
+        let (ofdm_mcs, ofdm_opt) = (u8::try_from(ofdm_mcs).ok()?, u8::try_from(ofdm_opt).ok()?);
+        let limit = limits.max(kaonic_mesh::radio_config::Modulation::Ofdm { mcs: ofdm_mcs, opt: ofdm_opt });
         Some(kaonic_mesh::settings::RadioSettings {
             frequency_hz,
             channel: u16::try_from(channel).ok()?,
             channel_spacing_hz,
-            ofdm_mcs: u8::try_from(ofdm_mcs).ok()?,
-            ofdm_opt: u8::try_from(ofdm_opt).ok()?,
-            // Saved before the OFDM limit: brought down to it.
-            tx_power: u8::try_from(tx_power).ok()?.min(kaonic_mesh::radio_config::TX_POWER_MAX_OFDM),
+            ofdm_mcs,
+            ofdm_opt,
+            // Saved before the limits for its MCS: brought down to them.
+            tx_power: u8::try_from(tx_power).ok()?.min(limit),
         })
     });
-    let settings = parsed.unwrap_or_else(kaonic_mesh::settings::RadioSettings::sub_ghz_default);
+    let settings = match parsed {
+        Some(settings) => settings,
+        // commd may still be starting with the hub: asked for a few seconds.
+        None => kaonic_hub::api::radio_bands::default_for_interface(app, iface, 5).await,
+    };
     let text = format!(
         "{},{},{},{},{},{}",
         settings.frequency_hz,
@@ -510,13 +587,7 @@ fn background(app: App) {
         loop {
             match events.recv().await {
                 Ok(event) if event.kind == "wifi.changed" => {
-                    if let Ok(wifi) = network_app.wifi.get().await {
-                        network_app.bus.publish(
-                            "network",
-                            "network.changed",
-                            kaonic_hub::api::network_state(&wifi),
-                        );
-                    }
+                    kaonic_hub::api::publish_network(&network_app).await;
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return,

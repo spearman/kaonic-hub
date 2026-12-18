@@ -31,6 +31,10 @@ const EARLY_ANNOUNCE_EVERY: Duration = Duration::from_secs(60);
 pub const GROUP_MAX_HOPS: u8 = 4;
 /// Seconds between updates of the GROUP relay's neighbour count.
 const NEIGHBOURS_EVERY: u64 = 10;
+/// How often (seconds) the mesh radio's settings are checked against what the mesh was given:
+/// a radio daemon restarting, or anyone writing the driver, must not move the mesh off its
+/// channel.
+const RADIO_GUARD_EVERY: u64 = 5;
 
 #[derive(Clone, Debug)]
 pub struct MeshConfig {
@@ -92,6 +96,8 @@ pub struct Mesh {
     traffic: Arc<Traffic>,
     /// What the driver has: read when the mesh started, updated when the band is reconfigured.
     settings: Mutex<Option<RadioSettings>>,
+    /// TX power set by adaptation in place of the settings' own, while it differs.
+    adapted_tx_power: Mutex<Option<u8>>,
     info: Arc<Mutex<NodeInfo>>,
     updates: broadcast::Sender<Peer>,
     config: MeshConfig,
@@ -205,6 +211,7 @@ impl Mesh {
             counters,
             traffic,
             settings: Mutex::new(settings),
+            adapted_tx_power: Mutex::new(None),
             info: Arc::new(Mutex::new(info)),
             updates,
             config: config.clone(),
@@ -247,6 +254,9 @@ impl Mesh {
                 tick.tick().await;
                 if ticks % NEIGHBOURS_EVERY == 0 {
                     watcher.update_group_neighbours().await;
+                }
+                if ticks.is_multiple_of(RADIO_GUARD_EVERY) {
+                    watcher.keep_radio_settings();
                 }
                 ticks += 1;
                 let heard = watcher.counters().rx_packets;
@@ -360,7 +370,8 @@ impl Mesh {
     }
 
     /// How long ago `peer` was last heard announcing.
-    fn unheard_for(&self, peer: &Peer) -> Duration {
+    /// How long since the peer last announced.
+    pub fn unheard_for(&self, peer: &Peer) -> Duration {
         match self.heard.lock().expect("heard lock").get(&peer.id) {
             Some(at) => at.elapsed(),
             None => Duration::from_secs(u64::try_from(now() - peer.last_seen).unwrap_or(0)),
@@ -467,7 +478,32 @@ impl Mesh {
         *self.settings.lock().expect("settings lock")
     }
 
-    /// After the mesh band was reconfigured (frequency, bit rate for airtime).
+    /// Puts the mesh radio back on the settings it was given when something else changed them.
+    fn keep_radio_settings(&self) {
+        if crate::radio::is_emulated(&self.config.radio) {
+            return;
+        }
+        let Some(mut settings) = self.radio_settings() else { return };
+        if let Some(power) = *self.adapted_tx_power.lock().expect("adapted power lock") {
+            settings.tx_power = power;
+        }
+        match crate::settings::apply(&crate::settings::sysfs_dir(&self.config.radio), &settings) {
+            Ok(written) if !written.is_empty() => {
+                log::warn!("radio {}: {} changed by something else; set back", self.config.radio, written.join(", "));
+            }
+            Ok(_) => {}
+            Err(error) => log::debug!("radio {}: cannot check its settings: {error}", self.config.radio),
+        }
+    }
+
+    /// The TX power adaptation runs instead of the configured one; None: the configured one.
+    /// Set before the driver is, so the settings are not put back meanwhile.
+    pub fn set_adapted_tx_power(&self, power: Option<u8>) {
+        *self.adapted_tx_power.lock().expect("adapted power lock") = power;
+    }
+
+    /// After the mesh band was reconfigured (frequency, bit rate for airtime). Called before the
+    /// new settings are written, so the mesh does not set the old ones back meanwhile.
     pub fn set_radio_settings(&self, settings: Option<RadioSettings>) {
         *self.settings.lock().expect("settings lock") = settings;
     }

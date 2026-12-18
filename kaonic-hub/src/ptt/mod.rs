@@ -107,6 +107,8 @@ pub struct TalkerView {
     pub is_admin: bool,
     pub local: bool,
     pub source: Option<&'static str>,
+    /// Relays the talk comes through (0: straight from the talker); none for our own.
+    pub hops: Option<u8>,
 }
 
 /// What sources are told.
@@ -462,10 +464,63 @@ enum Command {
     Unkey { source: Source },
     Audio { source: Source, pcm: Vec<i16> },
     TestTone,
+    /// Record `seconds` from the microphone (never transmitted) and answer its levels.
+    MicTest { seconds: u8, reply: oneshot::Sender<Result<MicLevels, MicTestError>> },
+    /// Play the last microphone test on this device's speaker.
+    MicReplay { reply: oneshot::Sender<Result<(), MicTestError>> },
     /// Transmit `signal` (16 kHz mono) as a burst, optionally looped.
     TestTx { signal: Vec<i16>, looped: bool, reply: oneshot::Sender<Result<(), KeyError>> },
     /// The settings changed: devices, mixer, squelch, jitter.
     Settings,
+}
+
+/// A voice packet's header for telemetry: who, which burst and frames, and what became of it.
+fn packet_event(kind: &str, packet: &Packet, hops: Option<u8>, outcome: &str) -> Value {
+    let hex: String = packet.talker.iter().map(|byte| format!("{byte:02x}")).collect();
+    json!({
+        "kind": kind, "talker": hex, "burst": packet.burst, "seq": packet.seq, "counter": packet.counter, "frames": packet.frames.len(),
+        "epoch": packet.epoch, "ttl": packet.ttl, "flags": packet.flags, "end": packet.is_end(), "hops": hops, "outcome": outcome,
+    })
+}
+
+/// A microphone test's recording, measured.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct MicLevels {
+    pub seconds: f32,
+    pub peak_dbfs: f32,
+    pub rms_dbfs: f32,
+    /// Share of samples at full scale, in percent.
+    pub clipped_pct: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicTestError {
+    NoMicrophone,
+    NoSpeaker,
+    /// Talking or receiving: the test would disturb it.
+    Busy,
+    NoRecording,
+}
+
+/// Peak, RMS and clipping of 16-bit samples.
+pub fn mic_levels(samples: &[i16]) -> MicLevels {
+    let dbfs = |value: f64| if value <= 0.0 { -96.0 } else { (20.0 * (value / 32768.0).log10()).max(-96.0) as f32 };
+    let peak = samples.iter().map(|sample| i32::from(*sample).abs()).max().unwrap_or(0);
+    let power = samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len().max(1) as f64;
+    let clipped = samples.iter().filter(|sample| i32::from(**sample).abs() >= 32_000).count();
+    MicLevels {
+        seconds: samples.len() as f32 / 16_000.0,
+        peak_dbfs: dbfs(f64::from(peak)),
+        rms_dbfs: dbfs(power.sqrt()),
+        clipped_pct: 100.0 * clipped as f32 / samples.len().max(1) as f32,
+    }
+}
+
+/// A microphone test being recorded.
+struct MicTest {
+    samples: Vec<i16>,
+    want: usize,
+    reply: oneshot::Sender<Result<MicLevels, MicTestError>>,
 }
 
 pub struct Ptt {
@@ -506,6 +561,8 @@ fn scale(pcm: &mut [i16], factor: f32) {
 }
 
 const SETTINGS_KEY: &str = "ptt.settings";
+/// Set once the stored settings moved to the codec defaults of 0.3.5 (FEC on, complexity 4).
+const CODEC_DEFAULTS_KEY: &str = "ptt.codec_defaults_0_3_5";
 /// Our burst counter (see `kaonic_ptt::Packet::counter`): the next value not yet handed out.
 /// Stored a block ahead, so a restart skips the unused rest and the counter still only grows.
 const COUNTER_KEY: &str = "ptt.counter";
@@ -545,12 +602,39 @@ impl Coalesce {
     }
 }
 
+/// Once: stored settings still on the earlier codec defaults (complexity 5, no FEC, 0 % loss)
+/// take the current ones. Values someone chose are kept.
+async fn upgrade_codec_defaults(app: &App, settings: &mut Settings, stored: bool) {
+    let done = app.store.call(|c| kaonic_store::settings::get_bool(c, CODEC_DEFAULTS_KEY, false)).await.unwrap_or(true);
+    if done {
+        return;
+    }
+    if stored && upgrade_codec(settings)
+        && let Ok(text) = serde_json::to_string(&*settings)
+    {
+        let _ = app.store.call(move |c| kaonic_store::settings::set(c, SETTINGS_KEY, &text)).await;
+        log::info!("ptt: codec settings moved to the new defaults (FEC on, complexity {})", settings.opus_complexity);
+    }
+    let _ = app.store.call(|c| kaonic_store::settings::set_bool(c, CODEC_DEFAULTS_KEY, true)).await;
+}
+
+/// Moves codec settings still on the earlier defaults to the current ones; true if it did.
+fn upgrade_codec(settings: &mut Settings) -> bool {
+    let old = (settings.opus_complexity, settings.opus_fec, settings.opus_packet_loss_pct) == (5, false, 0);
+    if old {
+        let new = opus::EncoderConfig::default();
+        (settings.opus_complexity, settings.opus_fec, settings.opus_packet_loss_pct) = (new.complexity, new.fec, new.packet_loss_pct);
+    }
+    old
+}
+
 impl Ptt {
     /// Starts push-to-talk: the engine waits for the group channel (the node may not be
     /// provisioned yet) and the UDP sessions listen on `udp_port`.
     pub async fn start(app: &App, udp_port: u16) -> Arc<Self> {
         let stored = app.store.call(|c| kaonic_store::settings::get(c, SETTINGS_KEY)).await.ok().flatten();
-        let settings = stored.as_deref().map(Settings::load).unwrap_or_default();
+        let mut settings = stored.as_deref().map(Settings::load).unwrap_or_default();
+        upgrade_codec_defaults(app, &mut settings, stored.is_some()).await;
         let (commands, receiver) = mpsc::channel(256);
         let ptt = Arc::new(Self {
             app: app.clone(),
@@ -664,6 +748,20 @@ impl Ptt {
         self.speaker() && self.commands.send(Command::TestTone).await.is_ok()
     }
 
+    /// Records `seconds` (1-10) from the microphone without transmitting, and measures it.
+    pub async fn mic_test(&self, seconds: u8) -> Result<MicLevels, MicTestError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::MicTest { seconds, reply }).await.map_err(|_| MicTestError::NoMicrophone)?;
+        tokio::time::timeout(Duration::from_secs(u64::from(seconds) + 5), answer).await.map_err(|_| MicTestError::NoMicrophone)?.map_err(|_| MicTestError::NoMicrophone)?
+    }
+
+    /// Plays the last microphone test on this device's speaker.
+    pub async fn mic_replay(&self) -> Result<(), MicTestError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::MicReplay { reply }).await.map_err(|_| MicTestError::NoSpeaker)?;
+        answer.await.map_err(|_| MicTestError::NoSpeaker)?
+    }
+
     /// What is played, 20 ms at a time.
     pub fn listen(&self) -> broadcast::Receiver<Pcm> {
         self.pcm.subscribe()
@@ -700,6 +798,11 @@ impl Ptt {
             "recent": snapshot.recent,
             "stats": snapshot.stats,
         })
+    }
+
+    /// Voice is being sent or played: anyone holds the floor.
+    pub fn on_air(&self) -> bool {
+        self.snapshot.lock().expect("ptt snapshot lock").floor != "idle"
     }
 
     fn publish_state(&self) {
@@ -780,6 +883,10 @@ struct Engine {
     /// The armed microphone's last frame, 0-1 and dBFS, for setting the squelch threshold.
     mic_level: (f32, f32),
     tone: Option<u32>,
+    mic_test: Option<MicTest>,
+    /// The last microphone test, and how far its replay has played.
+    mic_recording: Option<Arc<Vec<i16>>>,
+    mic_replay: Option<usize>,
 }
 
 impl Engine {
@@ -823,6 +930,9 @@ impl Engine {
             level: 0.0,
             mic_level: (0.0, kaonic_ptt::squelch::SILENT_DBFS),
             tone: None,
+            mic_test: None,
+            mic_recording: None,
+            mic_replay: None,
             counter: (0, 0),
             admin_talker: None,
             admin_counter: Coalesce::new(ADMIN_COUNTER_WRITE),
@@ -957,7 +1067,9 @@ impl Engine {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         self.refresh_trust().await;
         let mut tick = tokio::time::interval(Duration::from_millis(kaonic_ptt::FRAME_MS));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A late tick is made up at once: a test transmission sends one frame a tick and must
+        // keep to real time, or listeners run out of frames.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
         let mut trust_check = tokio::time::interval(Duration::from_secs(5));
         let mut level_tick = tokio::time::interval(Duration::from_millis(250));
         let mut device_check = tokio::time::interval(DEVICE_CHECK);
@@ -984,6 +1096,8 @@ impl Engine {
                     Some(frame) => self.on_device_frame(frame).await,
                     None => {
                         self.capture = None;
+                        // A test recording ends with the microphone (its caller is told).
+                        self.mic_test = None;
                         self.ptt.microphone.store(false, Ordering::Relaxed);
                         // The microphone is gone and would never close the squelch: let go
                         // of the floor.
@@ -1039,7 +1153,14 @@ impl Engine {
             })
         });
         let (id, codename) = peer.unwrap_or_else(|| (format!("{prefix:0<32}"), String::new()));
-        TalkerView { id, codename, is_admin: admin, local: local.is_some(), source: local.map(Source::name) }
+        TalkerView { id, codename, is_admin: admin, local: local.is_some(), source: local.map(Source::name), hops: None }
+    }
+
+    /// The same talker with new details; the floor and its start stay.
+    fn update_talker(&self, talker: TalkerView) {
+        self.ptt.snapshot.lock().expect("ptt snapshot lock").talker = Some(talker.clone());
+        let _ = self.ptt.control.send(Control::Talker(Some(talker)));
+        self.ptt.publish_state();
     }
 
     fn set_floor(&self, talker: Option<TalkerView>) {
@@ -1082,6 +1203,7 @@ impl Engine {
             audible_gaps: record.continuity.audible,
             depth_ms: record.continuity.depth(),
         };
+        crate::telemetry::event(|| json!({ "kind": "ptt.burst", "burst": &view }));
         let mut snapshot = self.ptt.snapshot.lock().expect("ptt snapshot lock");
         if snapshot.recent.len() == RECENT {
             snapshot.recent.pop_back();
@@ -1098,6 +1220,7 @@ impl Engine {
             kaonic_ptt::sign_admin(&mut packet, key);
         }
         self.relay.on_sent(&packet, Instant::now());
+        crate::telemetry::event(|| packet_event("ptt.tx", &packet, None, "sent"));
         let Some(group) = &self.group else { return };
         if group.send(&packet.encode()).await {
             self.ptt.snapshot.lock().expect("ptt snapshot lock").stats.tx_packets += 1;
@@ -1125,6 +1248,27 @@ impl Engine {
             }
             Command::Audio { source, pcm } => self.talk(source, pcm, now).await,
             Command::TestTone => self.tone = Some(0),
+            Command::MicTest { seconds, reply } => {
+                let _ = if self.capture.is_none() {
+                    reply.send(Err(MicTestError::NoMicrophone))
+                } else if self.keyed.is_some() || self.rx.is_some() {
+                    reply.send(Err(MicTestError::Busy))
+                } else {
+                    self.mic_replay = None;
+                    self.mic_test = Some(MicTest { samples: Vec::new(), want: usize::from(seconds.clamp(1, 10)) * 16_000, reply });
+                    Ok(())
+                };
+            }
+            Command::MicReplay { reply } => {
+                let _ = if self.playback.is_none() {
+                    reply.send(Err(MicTestError::NoSpeaker))
+                } else if self.mic_recording.is_none() {
+                    reply.send(Err(MicTestError::NoRecording))
+                } else {
+                    self.mic_replay = Some(0);
+                    reply.send(Ok(()))
+                };
+            }
             Command::TestTx { signal, looped, reply } => {
                 if signal.len() < opus::FRAME_SAMPLES {
                     let _ = reply.send(Err(KeyError::Unavailable("The test recording is too short.")));
@@ -1256,10 +1400,14 @@ impl Engine {
         // Copies relayed by several nodes are dropped first, before any signature check.
         match self.relay.on_heard(&packet, now, roll()) {
             Heard::New => {}
-            Heard::Duplicate | Heard::Own => return,
+            heard @ (Heard::Duplicate | Heard::Own) => {
+                crate::telemetry::event(|| packet_event("ptt.rx", &packet, Some(message.hops), if heard == Heard::Own { "own" } else { "duplicate" }));
+                return;
+            }
         }
         let key = (packet.talker, packet.burst);
         let verdict = self.gate.check(&packet, now);
+        crate::telemetry::event(|| packet_event("ptt.rx", &packet, Some(message.hops), if verdict == Verdict::Refused { "refused" } else { "taken" }));
         if verdict == Verdict::Refused {
             // Neither played nor relayed, and forgotten, so the genuine packet still counts.
             self.relay.forget(&packet);
@@ -1310,11 +1458,20 @@ impl Engine {
                 };
                 self.finish_burst(record, ended);
             }
-            let view = self.talker_view(packet.talker, admin, None);
+            let view = TalkerView { hops: Some(hops), ..self.talker_view(packet.talker, admin, None) };
             self.rx = Some(BurstRecord { talker: view.clone(), key, started_ms: now_ms(), started: now, frames: 0, lost: 0, hops: Some(hops), end_seen: false, continuity: Continuity::default() });
             self.set_floor(Some(view));
         } else if let Some(record) = &mut self.rx {
             record.hops = Some(record.hops.map_or(hops, |known| known.min(hops)));
+            // A shorter way in: the talker is nearer than it looked.
+            let nearer = (record.talker.hops > record.hops).then(|| {
+                record.talker.hops = record.hops;
+                record.talker.clone()
+            });
+            if let Some(view) = nearer {
+                self.update_talker(view);
+            }
+            let Some(record) = &mut self.rx else { return };
             if admin && !record.talker.is_admin {
                 record.talker.is_admin = true;
                 let view = record.talker.clone();
@@ -1347,6 +1504,17 @@ impl Engine {
         }
         let dbfs = kaonic_ptt::frame_level_dbfs(&frame);
         self.mic_level = (((dbfs + 60.0) / 60.0).clamp(0.0, 1.0), dbfs);
+        // A microphone test takes the input: nothing of it reaches the squelch or the air.
+        if let Some(test) = &mut self.mic_test {
+            test.samples.extend_from_slice(&frame);
+            if test.samples.len() >= test.want
+                && let Some(test) = self.mic_test.take()
+            {
+                let _ = test.reply.send(Ok(mic_levels(&test.samples)));
+                self.mic_recording = Some(Arc::new(test.samples));
+            }
+            return;
+        }
         match self.keyed.map(|(source, _)| source) {
             Some(Source::Device) => self.talk(Source::Device, frame, now).await,
             Some(Source::Squelch) => {
@@ -1463,6 +1631,20 @@ impl Engine {
                 self.set_floor(None);
             }
         }
+        // A microphone test played back, on the speaker only.
+        if let (Some(position), Some(recording)) = (self.mic_replay, self.mic_recording.clone()) {
+            let end = (position + opus::FRAME_SAMPLES).min(recording.len());
+            if let Some((_, speaker)) = &self.playback {
+                let mut frame = recording[position..end].to_vec();
+                if !self.hardware_volume
+                    && let Some(volume) = self.ptt.settings().volume
+                {
+                    scale(&mut frame, f32::from(volume) / 100.0);
+                }
+                let _ = speaker.try_send(frame);
+            }
+            self.mic_replay = (end < recording.len()).then_some(end);
+        }
         // The test tone: 1 s of 1 kHz on the speaker only.
         if let Some(frame) = self.tone {
             let tone: Vec<i16> = (0..opus::FRAME_SAMPLES)
@@ -1537,6 +1719,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_microphone_test_is_measured() {
+        let silence = mic_levels(&[0; 1600]);
+        assert_eq!((silence.peak_dbfs, silence.rms_dbfs, silence.clipped_pct), (-96.0, -96.0, 0.0));
+        let tone: Vec<i16> = (0..16_000).map(|i| ((i as f32 * 2.0 * std::f32::consts::PI * 1000.0 / 16_000.0).sin() * 16_384.0) as i16).collect();
+        let levels = mic_levels(&tone);
+        assert!((levels.peak_dbfs + 6.0).abs() < 0.2, "{levels:?}");
+        assert!((levels.rms_dbfs + 9.0).abs() < 0.2, "a sine is 3 dB under its peak: {levels:?}");
+        assert!((levels.seconds - 1.0).abs() < 1e-6 && levels.clipped_pct == 0.0);
+        assert_eq!(mic_levels(&[i16::MAX; 100]).clipped_pct, 100.0);
+    }
+
+    #[test]
     fn admin_counter_writes_are_coalesced_latest_wins() {
         let start = Instant::now();
         let mut counter = Coalesce::new(Duration::from_secs(10));
@@ -1567,9 +1761,16 @@ mod tests {
         let settings = Settings::default();
         assert_eq!((settings.volume, settings.mic_gain, settings.talk_input), (None, None, TalkInput::Device));
         assert!(settings.auto_arm && settings.squelch_enabled && settings.armed());
-        assert_eq!((settings.squelch_open_dbfs, settings.squelch_hysteresis_db, settings.squelch_hangover_ms, settings.squelch_preroll_ms), (-45.0, 6.0, 600, 120));
+        assert_eq!((settings.squelch_open_dbfs, settings.squelch_hysteresis_db, settings.squelch_hangover_ms, settings.squelch_preroll_ms), (-30.0, 6.0, 200, 120));
         assert_eq!((settings.jitter_target_ms, settings.jitter_max_ms), (120, 320));
-        assert_eq!((settings.opus_bitrate_bps, settings.opus_complexity, settings.opus_dtx, settings.opus_fec, settings.opus_cbr), (20_000, 5, true, false, false));
+        assert_eq!((settings.opus_bitrate_bps, settings.opus_complexity, settings.opus_dtx, settings.opus_fec, settings.opus_packet_loss_pct, settings.opus_cbr), (20_000, 4, true, true, 20, false));
+        // Stored on the earlier defaults: moved to these; chosen values stay.
+        let mut earlier = Settings { opus_complexity: 5, opus_fec: false, opus_packet_loss_pct: 0, ..Settings::default() };
+        assert!(upgrade_codec(&mut earlier));
+        assert_eq!((earlier.opus_complexity, earlier.opus_fec, earlier.opus_packet_loss_pct), (4, true, 20));
+        let mut chosen = Settings { opus_complexity: 9, opus_fec: false, opus_packet_loss_pct: 0, ..Settings::default() };
+        assert!(!upgrade_codec(&mut chosen));
+        assert_eq!(chosen.opus_complexity, 9);
         assert_eq!((settings.packet_frames, settings.packet_frames_max, settings.packet_align_ldpc), (4, 8, true));
         assert_eq!((settings.spectrum_enabled, settings.spectrum_bands, settings.rx_while_tx), (true, 14, false));
         // 28 fields in the API; the old vox fields are never shown.

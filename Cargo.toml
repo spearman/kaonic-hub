@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kaonic-handshake", "kaonic-hub", "kaonic-hub-common", "kaonic-hub-installer", "kaonic-hub-plugin", "kaonic-keystore", "kaonic-mesh", "kaonic-mux", "kaonic-pki", "kaonic-ptt", "kaonic-sim-air", "kaonic-store", "kaonic-trust", "kaonic-vpn", "kaonic-wifi"]
+members = ["kaonic-adapt", "kaonic-handshake", "kaonic-hub", "kaonic-hub-common", "kaonic-hub-installer", "kaonic-hub-plugin", "kaonic-keystore", "kaonic-mesh", "kaonic-mux", "kaonic-pki", "kaonic-ptt", "kaonic-sim-air", "kaonic-store", "kaonic-trust", "kaonic-vpn", "kaonic-wifi"]
 
 [workspace.package]
 edition = "2024"
@@ -46,3 +46,9 @@ codegen-units = 1
 # A panic in any thread ends the process, so systemd restarts it (Restart=always) rather than
 # a dead thread leaving a hub that looks alive but no longer hears the radio.
 panic = "abort"
+
+# Release code with symbols and line tables, for perf on the board.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

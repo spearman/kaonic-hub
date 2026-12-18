@@ -106,6 +106,7 @@ pub async fn node_limited(air: &Air, name: &str, keys: &Keys, admin_id: [u8; 16]
         max_packet: 799,
         limits,
         share,
+        managed: None,
         forward: rules,
     };
     let id = keys.identity().hash().to_hex();

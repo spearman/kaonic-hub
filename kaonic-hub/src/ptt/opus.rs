@@ -83,7 +83,8 @@ pub struct EncoderConfig {
 
 impl Default for EncoderConfig {
     fn default() -> Self {
-        Self { bitrate_bps: 20_000, complexity: 5, dtx: true, fec: false, packet_loss_pct: 0, cbr: false }
+        // In-band FEC for 20 % frame loss: each frame carries a low-rate copy of the one before.
+        Self { bitrate_bps: 20_000, complexity: 4, dtx: true, fec: true, packet_loss_pct: 20, cbr: false }
     }
 }
 

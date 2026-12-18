@@ -1,15 +1,17 @@
 //! Who a provisioned Kaonic node trusts: its admin root, its own certificate and the
-//! admin-signed [`Allowlist`].
+//! admin-signed [`Allowlist`]; and the admin-signed [`NetworkConfig`] for internet sharing.
 //!
 //! A peer is trusted when it is the admin itself, or when it holds a certificate issued by
 //! the root, bound to the identity it presents, and its identity is on the allowlist.
 //! No I/O: the hub stores the parts in `kaonic-keystore`.
 
 mod allowlist;
+pub mod netconf;
 
 use std::fmt;
 
 pub use allowlist::Allowlist;
+pub use netconf::NetworkConfig;
 pub use kaonic_pki::{Certificate, Identity, IdentityHash};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

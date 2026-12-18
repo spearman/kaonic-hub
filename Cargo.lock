@@ -288,15 +288,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -701,19 +692,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "kaonic-crc"
+name = "kaonic-adapt"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
 dependencies = [
- "crc32fast",
- "libc",
- "log",
+ "serde",
+]
+
+[[package]]
+name = "kaonic-crc"
+version = "0.2.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
+
+[[package]]
+name = "kaonic-fec"
+version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
+dependencies = [
+ "kaonic-crc",
+ "kaonic-frame",
 ]
 
 [[package]]
 name = "kaonic-frame"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 
 [[package]]
 name = "kaonic-handshake"
@@ -727,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "kaonic-hub"
-version = "0.3.0"
+version = "0.4.2"
 dependencies = [
  "argon2",
  "axum",
@@ -737,6 +739,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kaonic-adapt",
  "kaonic-handshake",
  "kaonic-hub-common",
  "kaonic-hub-installer",
@@ -745,6 +748,7 @@ dependencies = [
  "kaonic-mux",
  "kaonic-pki",
  "kaonic-ptt",
+ "kaonic-sim-air",
  "kaonic-store",
  "kaonic-trust",
  "kaonic-vpn",
@@ -753,6 +757,7 @@ dependencies = [
  "log",
  "pbkdf2",
  "rcgen",
+ "reticulum",
  "rustls",
  "serde",
  "serde_json",
@@ -822,6 +827,8 @@ name = "kaonic-mesh"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "kaonic-adapt",
+ "kaonic-fec",
  "kaonic-frame",
  "kaonic-handshake",
  "kaonic-mux",
@@ -844,9 +851,10 @@ version = "0.1.0"
 [[package]]
 name = "kaonic-net"
 version = "0.1.0"
-source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#3b1a75842a974fc700508205bfb3858428320a2c"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/kaonic-radio.git?branch=main#cdcee467f45ebd72b38276cab7a7c3780c81adb4"
 dependencies = [
  "kaonic-crc",
+ "kaonic-fec",
  "kaonic-frame",
  "labrador-ldpc",
  "log",
@@ -890,6 +898,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "kaonic-pki",
+ "sha2",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
 name = "kaonic-hub"
-version = "0.3.0"
+version = "0.4.2"
 description = "The Kaonic hub service: web UI, API, Wi-Fi and trust for a Kaonic device."
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +21,7 @@ kaonic-hub-common = { path = "../kaonic-hub-common" }
 # Plugin records, manifests and token checks; the installer itself runs as its own program.
 kaonic-hub-installer = { path = "../kaonic-hub-installer" }
 kaonic-keystore = { path = "../kaonic-keystore" }
+kaonic-adapt = { path = "../kaonic-adapt" }
 kaonic-mesh = { path = "../kaonic-mesh" }
 kaonic-mux = { path = "../kaonic-mux" }
 kaonic-pki = { path = "../kaonic-pki" }
@@ -49,4 +50,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 http-body-util = "0.1"
+# Several nodes on the emulated radio in one test.
+kaonic-sim-air = { path = "../kaonic-sim-air" }
+reticulum = { workspace = true }
 tower = { version = "0.5", default-features = false, features = ["util"] }

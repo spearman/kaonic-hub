@@ -1,15 +1,20 @@
 //! kaonic-hub: the service behind a Kaonic device's web UI.
 
 pub mod api;
+pub mod adapt;
 pub mod app;
 pub mod auth;
 pub mod boot;
 pub mod clock;
 pub mod error;
+pub mod eventlog;
 pub mod events;
 pub mod group_key;
 pub mod identity;
+pub mod mdns;
+pub mod media;
 pub mod mnemonic;
+pub mod osupdate;
 pub mod plugin_api;
 pub mod plugins;
 pub mod provision;
@@ -18,9 +23,13 @@ pub mod secure;
 pub mod random;
 pub mod remote;
 pub mod server;
+pub mod sharing;
+pub mod speedtest;
 pub mod system;
+pub mod telemetry;
 pub mod timesync;
 pub mod tls;
+pub mod usb;
 pub mod web;
 pub mod wifi;
 

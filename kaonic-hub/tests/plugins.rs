@@ -151,6 +151,7 @@ fn hub(bench: &Bench) -> Hub {
         vpn_config: None,
         plugins: Default::default(),
         commd: None,
+        sharing: Default::default(),
     });
     Hub { router: kaonic_hub::router(app.clone()), app, cookie: None, csrf: None }
 }

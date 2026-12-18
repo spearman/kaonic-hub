@@ -67,6 +67,8 @@ pub struct Inner {
     pub plugins: std::sync::OnceLock<Arc<crate::plugins::Plugins>>,
     /// The radio daemon, which drives the radio front-ends (the sub-GHz filter); None without one.
     pub commd: Option<Arc<kaonic_mesh::commd::Commd>>,
+    /// Network-wide internet sharing: the signed settings held and what peers report.
+    pub sharing: crate::sharing::Sharing,
 }
 
 #[derive(Clone)]

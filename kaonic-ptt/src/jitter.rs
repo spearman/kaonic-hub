@@ -1,7 +1,9 @@
 //! Playout of one burst: frames are held for a target delay
 //! (120 ms), put back in order, and played one every 20 ms. A frame that never came is
 //! played as `Lost`, so the decoder conceals it (Opus PLC or in-band FEC). A new burst
-//! replaces the old one; frames that arrive after their turn are dropped. Bursts are told
+//! replaces the old one; frames that arrive after their turn are dropped, and each one
+//! delays the playout by a frame (up to the maximum depth), so a talker whose clock runs a
+//! little slow, or a path that got slower, does not keep falling behind. Bursts are told
 //! apart by talker and burst id: two talkers' random ids can be the same.
 
 use std::collections::HashMap;
@@ -90,6 +92,11 @@ impl Jitter {
             if let Some(index) = current.concealed.iter().position(|lost| *lost == seq) {
                 current.concealed.swap_remove(index);
                 self.stats.late += 1;
+                // Frames come later than the playout expects: play one frame later from now on.
+                let depth = Self::frame_time() * (current.frames.keys().map(|seq| ahead(*seq, current.next_seq)).max().map_or(0, |ahead| ahead + 1)).max(0) as u32;
+                if self.max.is_none_or(|max| depth + Self::frame_time() <= max) {
+                    current.next_at += Self::frame_time();
+                }
             }
             return;
         }
@@ -263,6 +270,23 @@ mod tests {
         assert_eq!(jitter.stats().late, 1);
         jitter.push(b(1), 4, vec![4], now + ms(401));
         assert_eq!(jitter.stats().late, 1, "counted once");
+    }
+
+    #[test]
+    fn late_frames_delay_the_playout_so_a_slow_talker_stops_falling_behind() {
+        let now = Instant::now();
+        let mut jitter = Jitter::new(ms(40));
+        jitter.set_limits(ms(40), ms(200));
+        jitter.push(b(1), 0, vec![0], now);
+        // Frame 1 comes 30 ms after its turn: concealed, then late.
+        assert_eq!(drain(&mut jitter, now + ms(40)), vec![Playout::Frame(vec![0])]);
+        assert_eq!(drain(&mut jitter, now + ms(60)), vec![Playout::Lost]);
+        jitter.push(b(1), 1, vec![1], now + ms(90));
+        assert_eq!(jitter.stats().late, 1);
+        // The playout waits one frame longer: frame 2, arriving 10 ms after its old turn, plays.
+        jitter.push(b(1), 2, vec![2], now + ms(90));
+        assert_eq!(jitter.pop(now + ms(80)), None, "held one frame longer");
+        assert_eq!(drain(&mut jitter, now + ms(100)), vec![Playout::Frame(vec![2])]);
     }
 
     #[test]

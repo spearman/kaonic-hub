@@ -1,4 +1,4 @@
-//! kaonic-hub's mesh VPN: IPv4 over the authenticated mesh links (`kaonic_mesh::links`).
+//! kaonic-hub's mesh VPN: IPv4 over the authenticated mesh links.
 //!
 //! - [`ip`]: prefixes and IPv4 headers.
 //! - [`table`]: peers' tunnel addresses and advertised prefixes.
@@ -10,6 +10,7 @@
 //! - [`firewall`]: keeps management ports off the tunnel.
 //! - [`flood`]: limits on broadcast and multicast.
 //! - [`share`]: client networks, internet gateway and uplink.
+//! - [`probe`]: whether the upstream has working internet.
 //! - [`forward`], `lan`: UDP multicast and broadcast forwarding between client networks.
 //!
 //! Each node gets a tunnel address from its identity hash (in `10.77.0.0/16` by default).
@@ -25,6 +26,7 @@ pub mod ip;
 pub mod kernel;
 #[cfg(target_os = "linux")]
 pub mod lan;
+pub mod probe;
 pub mod reliable;
 pub mod service;
 pub mod share;

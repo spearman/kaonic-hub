@@ -15,6 +15,7 @@ use reticulum::transport::Transport;
 use tokio::sync::broadcast;
 
 use crate::node::{Mesh, hex};
+use crate::traffic::LinkPurpose;
 
 /// A link this node opened to a peer.
 pub struct OutLink {
@@ -68,8 +69,9 @@ impl OutLink {
 }
 
 impl Mesh {
-    /// Opens (or reuses) a link to the peer `id` and waits until it is active.
-    pub async fn open_link(&self, id: &str, timeout: Duration) -> io::Result<OutLink> {
+    /// Opens (or reuses) a link to the peer `id` and waits until it is active. `purpose` labels
+    /// its frames in the traffic analyser.
+    pub async fn open_link(&self, id: &str, purpose: LinkPurpose, timeout: Duration) -> io::Result<OutLink> {
         let desc = self.destination_of(id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this node has not been heard announcing"))?;
         let transport = self.transport().clone();
         // Subscribe first: the activation must not slip past.
@@ -79,6 +81,7 @@ impl Mesh {
             let link = link.lock().await;
             (*link.id(), link.status() == LinkStatus::Active)
         };
+        self.traffic().tag_link(&link_id, purpose, Some(id));
         if !active && let Err(error) = wait_active(&mut events, link_id, timeout).await {
             // A pending link would be handed out again by the next attempt and never come up.
             let _ = transport.lock().await.link_close(link_id).await;

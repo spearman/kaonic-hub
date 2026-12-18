@@ -130,6 +130,7 @@ async fn bench_without_sockets(name: &str, plugins: &[(&str, &str)]) -> Bench {
         vpn_config: None,
         plugins: Default::default(),
         commd: None,
+        sharing: Default::default(),
     });
     Bench { installer, app }
 }
