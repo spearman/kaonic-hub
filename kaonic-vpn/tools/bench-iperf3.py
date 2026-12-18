@@ -13,10 +13,10 @@ With --tcp-search, runs the same rate search as UDP instead, with `-b`.
 
     python3 bench-iperf3.py 10.78.188.84                  # iperf3 -s already running there
     python3 bench-iperf3.py 10.78.188.84 --server "ssh root@10.78.188.84"
-    python3 bench-iperf3.py 10.78.188.84 --sizes 758,512,256 --loss-pct 2 --secs 20
+    python3 bench-iperf3.py 10.78.188.84 --sizes 1472,1024,512 --loss-pct 2 --secs 20
     python3 bench-iperf3.py 10.78.188.84 --proto tcp
     python3 bench-iperf3.py 10.78.188.84 --proto tcp --tcp-search
-    python3 bench-iperf3.py 10.78.188.84 --proto tcp --sizes 746 --tcp-windows 2K,4K,8K,16K
+    python3 bench-iperf3.py 10.78.188.84 --proto tcp --sizes 1460 --tcp-windows 2K,4K,8K,16K
     python3 bench-iperf3.py 10.78.188.84 --dry-run        # show the first commands
 
 The client runs on this machine. The server is either already running
@@ -24,8 +24,8 @@ The client runs on this machine. The server is either already running
 `ssh [options] [user@]host`; the script stops it at the end. Logins must not
 prompt for a password: check with `<ssh command> -o BatchMode=yes true` first.
 
-Sizes: 758 B is the largest datagram that fits the VPN's 786 B tunnel MTU
-(default LDPC build) after 20 B IPv4 and 8 B UDP headers. Larger ones are sent
+Sizes: 1472 B is the largest datagram that fits the VPN's 1500 B tunnel MTU
+(1900 B VPN packets) after 20 B IPv4 and 8 B UDP headers. Larger ones are sent
 as IP fragments, and losing any fragment loses the datagram.
 
 Loss: the larger of what the server reports (gaps in the sequence numbers) and
@@ -34,7 +34,7 @@ overload some are still in flight when the test ends; the server does not see
 those as lost, but they were not delivered at that rate either.
 
 TCP sizes are segment sizes (MSS): each packet is the MSS plus 40 B of IPv4 and
-TCP headers, so 746 is the largest at the 786 B tunnel MTU (the VPN clamps
+TCP headers, so 1460 is the largest at the 1500 B tunnel MTU (the VPN clamps
 connections to it anyway). iperf3's `-l` is only how much it writes to the
 socket at a time; TCP cuts the stream into segments itself. It does matter for
 the figures: iperf3 counts TCP bytes in whole writes, so the script passes
@@ -77,7 +77,7 @@ from pathlib import Path
 
 UDP = "udp"
 TCP = "tcp"
-DEFAULT_SIZES = {UDP: "758,512,256", TCP: "746,512,256"}
+DEFAULT_SIZES = {UDP: "1472,1024,512", TCP: "1460,1024,512"}
 
 # Allowed beyond --secs for one test: connecting and collecting the server's
 # results over a VPN that may be saturated.
@@ -478,9 +478,9 @@ def main():
                    help="TCP: iperf3 -l, the write size; iperf3 counts TCP bytes in whole writes "
                         "(default: %(default)s)")
     p.add_argument("--secs", type=int, default=20, help="length of each test (default: %(default)s)")
-    p.add_argument("--start", type=parse_rate, default=parse_rate("20K"),
-                   help="first rate tried (default: 20K)")
-    p.add_argument("--max", type=parse_rate, default=parse_rate("2M"), help="highest rate tried (default: 2M)")
+    p.add_argument("--start", type=parse_rate, default=parse_rate("200K"),
+                   help="first rate tried (default: 200K)")
+    p.add_argument("--max", type=parse_rate, default=parse_rate("4M"), help="highest rate tried (default: 4M)")
     p.add_argument("--precision", type=float, default=1.1,
                    help="stop when the lossy rate is under this times the good one (default: %(default)s)")
     p.add_argument("--retries", type=int, default=3,
